@@ -13,6 +13,7 @@
 
 const fs = require('fs/promises')
 const logger = require('./logger')
+const { isLoggingDisabled } = require('./loggingPolicy')
 
 // 默认文件大小上限：10MB
 const DEFAULT_MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024
@@ -54,6 +55,9 @@ async function getFileSize(filepath) {
  * @param {number} options.maxFileSize - 文件大小上限（字节），默认从环境变量或 10MB
  */
 async function safeRotatingAppend(filepath, line, options = {}) {
+  if (isLoggingDisabled()) {
+    return
+  }
   const maxFileSize = options.maxFileSize || getMaxFileSize()
 
   const currentSize = await getFileSize(filepath)

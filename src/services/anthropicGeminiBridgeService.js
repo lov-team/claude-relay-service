@@ -33,6 +33,7 @@ const crypto = require('crypto')
 const fs = require('fs')
 const path = require('path')
 const logger = require('../utils/logger')
+const { isLoggingDisabled } = require('../utils/loggingPolicy')
 const { getProjectRoot } = require('../utils/projectPaths')
 const { createRequestDetailMeta } = require('../utils/requestDetailHelper')
 const geminiAccountService = require('./account/geminiAccountService')
@@ -1770,7 +1771,7 @@ function writeAnthropicSseEvent(res, event, data) {
  * 只在环境变量 ANTHROPIC_DEBUG_TOOLS_DUMP 启用时生效
  */
 function dumpToolsPayload({ vendor, model, tools, toolChoice }) {
-  if (!isEnvEnabled(process.env[TOOLS_DUMP_ENV])) {
+  if (isLoggingDisabled() || !isEnvEnabled(process.env[TOOLS_DUMP_ENV])) {
     return
   }
   if (!Array.isArray(tools) || tools.length === 0) {

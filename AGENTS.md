@@ -104,7 +104,14 @@ ssh ubuntu@18.143.117.1 'cd /mnt/data50/claude-relay-service-old && \
 services:
   claude-relay:
     image: claude-relay-service-old:master-cc-on
+    environment:
+      DISABLE_LOGGING: "true"
+      CLAUDE_UPSTREAM_LOG: "false"
+    logging:
+      driver: "none"
 ```
+
+生产中继关闭应用日志、上游请求转储、Redis 请求明细采集和 Docker 日志。保留服务器上的 override，重建后检查 `/app/logs` 无新增文件，并通过健康检查确认服务状态。
 
 ```bash
 ssh ubuntu@18.143.117.1 'cd /mnt/data50/claude-relay-service-old && \

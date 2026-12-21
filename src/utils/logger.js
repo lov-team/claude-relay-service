@@ -6,6 +6,7 @@ const path = require('path')
 const fs = require('fs')
 const os = require('os')
 const { maskTokensDeep } = require('./tokenMask')
+const { isLoggingDisabled, createRelayLogger } = require('./loggingPolicy')
 
 // 安全的 JSON 序列化函数，处理循环引用和特殊字符
 const safeStringify = (obj, maxDepth = Infinity) => {
@@ -178,7 +179,7 @@ const consoleFormat = createConsoleFormat()
 const isTestEnv = process.env.NODE_ENV === 'test' || process.env.JEST_WORKER_ID
 
 // 📁 确保日志目录存在并设置权限
-if (!fs.existsSync(config.logging.dirname)) {
+if (!isLoggingDisabled() && !fs.existsSync(config.logging.dirname)) {
   fs.mkdirSync(config.logging.dirname, { recursive: true, mode: 0o755 })
 }
 
@@ -216,19 +217,15 @@ const createRotateTransport = (filename, level = null) => {
   return transport
 }
 
-const dailyRotateFileTransport = createRotateTransport('claude-relay-%DATE%.log')
-const errorFileTransport = createRotateTransport('claude-relay-error-%DATE%.log', 'error')
-
 // 🔒 创建专门的安全日志记录器
-const securityLogger = winston.createLogger({
+const securityLogger = createRelayLogger(() => ({
   level: 'warn',
   format: fileFormat,
-  transports: [createRotateTransport('claude-relay-security-%DATE%.log', 'warn')],
-  silent: false
-})
+  transports: [createRotateTransport('claude-relay-security-%DATE%.log', 'warn')]
+}))
 
 // 🔐 创建专门的认证详细日志记录器（记录完整的认证响应）
-const authDetailLogger = winston.createLogger({
+const authDetailLogger = createRelayLogger(() => ({
   level: 'info',
   format: winston.format.combine(
     winston.format.timestamp({ format: () => formatDateWithTimezone(new Date(), false) }),
@@ -238,18 +235,17 @@ const authDetailLogger = winston.createLogger({
       return `[${timestamp}] ${level.toUpperCase()}: ${message}\n${jsonData}\n${'='.repeat(80)}`
     })
   ),
-  transports: [createRotateTransport('claude-relay-auth-detail-%DATE%.log', 'info')],
-  silent: false
-})
+  transports: [createRotateTransport('claude-relay-auth-detail-%DATE%.log', 'info')]
+}))
 
 // 🌟 增强的 Winston logger
-const logger = winston.createLogger({
+const logger = createRelayLogger(() => ({
   level: process.env.LOG_LEVEL || config.logging.level,
   format: fileFormat,
   transports: [
     // 📄 文件输出
-    dailyRotateFileTransport,
-    errorFileTransport,
+    createRotateTransport('claude-relay-%DATE%.log'),
+    createRotateTransport('claude-relay-error-%DATE%.log', 'error'),
 
     // 🖥️ 控制台输出
     new winston.transports.Console({
@@ -287,7 +283,7 @@ const logger = winston.createLogger({
 
   // 防止进程退出
   exitOnError: false
-})
+}))
 
 // 🎯 增强的自定义方法
 logger.success = (message, metadata = {}) => {

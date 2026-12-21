@@ -2,15 +2,16 @@ const winston = require('winston')
 const path = require('path')
 const fs = require('fs')
 const { maskToken, maskTokensDeep } = require('./tokenMask')
+const { isLoggingDisabled, createRelayLogger } = require('./loggingPolicy')
 
 // 确保日志目录存在
 const logDir = path.join(process.cwd(), 'logs')
-if (!fs.existsSync(logDir)) {
+if (!isLoggingDisabled() && !fs.existsSync(logDir)) {
   fs.mkdirSync(logDir, { recursive: true })
 }
 
 // 创建专用的 token 刷新日志记录器
-const tokenRefreshLogger = winston.createLogger({
+const tokenRefreshLogger = createRelayLogger(() => ({
   level: 'info',
   format: winston.format.combine(
     winston.format.timestamp({
@@ -37,10 +38,10 @@ const tokenRefreshLogger = winston.createLogger({
   ],
   // 错误处理
   exitOnError: false
-})
+}))
 
 // 在开发环境添加控制台输出
-if (process.env.NODE_ENV !== 'production') {
+if (!isLoggingDisabled() && process.env.NODE_ENV !== 'production') {
   tokenRefreshLogger.add(
     new winston.transports.Console({
       format: winston.format.combine(winston.format.colorize(), winston.format.simple())

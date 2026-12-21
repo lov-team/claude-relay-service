@@ -15,6 +15,7 @@
 const fs = require('fs')
 const path = require('path')
 const { maskToken } = require('./tokenMask')
+const { isLoggingDisabled } = require('./loggingPolicy')
 
 const LOG_DIR = path.join(__dirname, '../../logs')
 const SENSITIVE_HEADER_KEYS = new Set([
@@ -28,7 +29,7 @@ const MAX_BODY_BYTES = 512 * 1024 // 512KB，超大 body 截断，避免单条�
 
 function isEnabled() {
   const raw = process.env.CLAUDE_UPSTREAM_LOG
-  return raw === '1' || raw === 'true' || raw === 'yes'
+  return !isLoggingDisabled() && (raw === '1' || raw === 'true' || raw === 'yes')
 }
 
 function sanitizeHeaders(headers) {

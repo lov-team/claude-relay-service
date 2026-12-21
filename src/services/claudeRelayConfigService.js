@@ -5,6 +5,7 @@
 
 const redis = require('../models/redis')
 const logger = require('../utils/logger')
+const { isLoggingDisabled } = require('../utils/loggingPolicy')
 const metadataUserIdHelper = require('../utils/metadataUserIdHelper')
 
 const CONFIG_KEY = 'claude_relay_config'
@@ -42,6 +43,12 @@ let configCache = null
 let configCacheTime = 0
 const CONFIG_CACHE_TTL = 60000 // 1分钟缓存
 
+function effectiveConfig(config) {
+  return isLoggingDisabled()
+    ? { ...config, requestDetailCaptureEnabled: false, requestDetailBodyPreviewEnabled: false }
+    : config
+}
+
 class ClaudeRelayConfigService {
   /**
    * 从 metadata.user_id 中提取原始 sessionId
@@ -60,6 +67,10 @@ class ClaudeRelayConfigService {
    * @returns {Promise<Object>} 配置对象
    */
   async getConfig() {
+    return effectiveConfig(await this._getStoredConfig())
+  }
+
+  async _getStoredConfig() {
     try {
       // 检查缓存
       if (configCache && Date.now() - configCacheTime < CONFIG_CACHE_TTL) {
@@ -97,7 +108,7 @@ class ClaudeRelayConfigService {
   async updateConfig(newConfig, updatedBy) {
     try {
       const client = redis.getClientSafe()
-      const currentConfig = await this.getConfig()
+      const currentConfig = await this._getStoredConfig()
 
       const updatedConfig = {
         ...currentConfig,
@@ -118,7 +129,7 @@ class ClaudeRelayConfigService {
         concurrentRequestQueueEnabled: updatedConfig.concurrentRequestQueueEnabled
       })
 
-      return updatedConfig
+      return effectiveConfig(updatedConfig)
     } catch (error) {
       logger.error('❌ Failed to update Claude relay config:', error)
       throw error
