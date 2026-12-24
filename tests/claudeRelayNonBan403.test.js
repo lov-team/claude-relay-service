@@ -371,10 +371,14 @@ describe('Claude relay non-ban HTTP 403 handling', () => {
     })
     expect(unifiedClaudeScheduler.selectAccountForApiKey).toHaveBeenCalledTimes(2)
     expect(unifiedClaudeScheduler.selectAccountForApiKey.mock.calls[0][5]).toEqual({
-      excludeAccountIds: []
+      excludeAccountIds: [],
+      isStream: false,
+      isCountTokens: false
     })
     expect(unifiedClaudeScheduler.selectAccountForApiKey.mock.calls[1][5]).toEqual({
-      excludeAccountIds: [accountId]
+      excludeAccountIds: [accountId],
+      isStream: false,
+      isCountTokens: false
     })
   })
 
@@ -462,10 +466,12 @@ describe('Claude relay non-ban HTTP 403 handling', () => {
     })
     expect(unifiedClaudeScheduler.selectAccountForApiKey).toHaveBeenCalledTimes(2)
     expect(unifiedClaudeScheduler.selectAccountForApiKey.mock.calls[0][5]).toEqual({
-      excludeAccountIds: []
+      excludeAccountIds: [],
+      isStream: true
     })
     expect(unifiedClaudeScheduler.selectAccountForApiKey.mock.calls[1][5]).toEqual({
-      excludeAccountIds: [accountId]
+      excludeAccountIds: [accountId],
+      isStream: true
     })
   })
 
@@ -510,7 +516,9 @@ describe('Claude relay non-ban HTTP 403 handling', () => {
 
     expect(unifiedClaudeScheduler.selectAccountForApiKey).toHaveBeenCalledTimes(2)
     expect(unifiedClaudeScheduler.selectAccountForApiKey.mock.calls[1][5]).toEqual({
-      excludeAccountIds: [firstAccountId]
+      excludeAccountIds: [firstAccountId],
+      isStream: false,
+      isCountTokens: false
     })
     expect(upstreamErrorHelper.markTempUnavailable).not.toHaveBeenCalled()
     expect(response.statusCode).toBe(200)
@@ -554,7 +562,8 @@ describe('Claude relay non-ban HTTP 403 handling', () => {
 
     expect(unifiedClaudeScheduler.selectAccountForApiKey).toHaveBeenCalledTimes(2)
     expect(unifiedClaudeScheduler.selectAccountForApiKey.mock.calls[1][5]).toEqual({
-      excludeAccountIds: [firstAccountId]
+      excludeAccountIds: [firstAccountId],
+      isStream: true
     })
     expect(upstreamErrorHelper.markTempUnavailable).not.toHaveBeenCalled()
     expect(responseStream.statusCode).toBe(200)

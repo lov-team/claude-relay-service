@@ -15,6 +15,11 @@ const { isSchedulable, sortAccountsByPriority } = require('../../utils/commonHel
 const upstreamErrorHelper = require('../../utils/upstreamErrorHelper')
 const config = require('../../../config/config')
 const userAgentPoolService = require('../userAgentPoolService')
+const claudeAntiDistillationService = require('../claudeAntiDistillationService')
+const accountNurtureConfigService = require('../accountNurtureConfigService')
+
+const MAX_USAGE_SNAPSHOT_STALE_MS = 24 * 60 * 60 * 1000
+const HEADROOM_TIE_BREAK_MIN_DIFF_PERCENT = 5
 
 /**
  * Check if account is Pro (not Max)
@@ -66,6 +71,222 @@ class UnifiedClaudeScheduler {
     })
 
     return matchedAccounts.length > 0 ? matchedAccounts : accounts
+  }
+
+  async _loadNurtureConfigSafe() {
+    try {
+      const client = typeof redis.getClientSafe === 'function' ? redis.getClientSafe() : null
+      if (!client || typeof client.get !== 'function') {
+        return null
+      }
+      if (
+        !accountNurtureConfigService ||
+        typeof accountNurtureConfigService.getConfig !== 'function'
+      ) {
+        return null
+      }
+      return await accountNurtureConfigService.getConfig()
+    } catch {
+      return null
+    }
+  }
+
+  _extractAccountLiveUtilization(account, nowMs = Date.now()) {
+    if (!account || typeof account !== 'object') {
+      return null
+    }
+
+    const parseFinitePercent = (val) => {
+      if (val === null || val === undefined || val === '') {
+        return null
+      }
+      const num = Number(val)
+      return Number.isFinite(num) && num >= 0 ? num : null
+    }
+
+    const isWindowActive = (resetsAt) => {
+      if (!resetsAt) {
+        return true
+      }
+      const resetMs = Date.parse(resetsAt)
+      return !Number.isFinite(resetMs) || resetMs > nowMs
+    }
+
+    const isSnapshotFresh = (updatedAt) => {
+      if (!updatedAt) {
+        return true
+      }
+      const updatedMs = Date.parse(updatedAt)
+      if (!Number.isFinite(updatedMs)) {
+        return false
+      }
+      return nowMs - updatedMs <= MAX_USAGE_SNAPSHOT_STALE_MS
+    }
+
+    let usageObj = null
+    if (typeof account.claudeUsage === 'string' && account.claudeUsage.trim()) {
+      try {
+        const parsed = JSON.parse(account.claudeUsage)
+        if (parsed && typeof parsed === 'object') {
+          usageObj = parsed
+        } else {
+          return null
+        }
+      } catch {
+        return null
+      }
+    } else if (account.claudeUsage && typeof account.claudeUsage === 'object') {
+      usageObj = account.claudeUsage
+    }
+
+    const values = []
+    if (usageObj) {
+      if (!isSnapshotFresh(usageObj.updatedAt || account.claudeUsageUpdatedAt)) {
+        return null
+      }
+      const fiveHour = usageObj.fiveHour || usageObj.five_hour
+      const sevenDay = usageObj.sevenDay || usageObj.seven_day
+      if (fiveHour && isWindowActive(fiveHour.resetsAt || fiveHour.resets_at)) {
+        const util5h = parseFinitePercent(fiveHour.utilization)
+        if (util5h !== null) {
+          values.push(util5h)
+        }
+      }
+      if (sevenDay && isWindowActive(sevenDay.resetsAt || sevenDay.resets_at)) {
+        const util7d = parseFinitePercent(sevenDay.utilization)
+        if (util7d !== null) {
+          values.push(util7d)
+        }
+      }
+    } else if (isSnapshotFresh(account.claudeUsageUpdatedAt)) {
+      if (isWindowActive(account.claudeFiveHourResetsAt)) {
+        const util5h = parseFinitePercent(account.claudeFiveHourUtilization)
+        if (util5h !== null) {
+          values.push(util5h)
+        }
+      }
+      if (isWindowActive(account.claudeSevenDayResetsAt)) {
+        const util7d = parseFinitePercent(account.claudeSevenDayUtilization)
+        if (util7d !== null) {
+          values.push(util7d)
+        }
+      }
+    }
+
+    return values.length > 0 ? Math.max(...values) : null
+  }
+
+  _resolveSwitchAtUsagePercent(account, nurtureConfig = null) {
+    const raw =
+      account?.switchAtUsagePercent !== undefined &&
+      account?.switchAtUsagePercent !== null &&
+      account?.switchAtUsagePercent !== ''
+        ? account.switchAtUsagePercent
+        : nurtureConfig?.switchAtUsagePercent
+    if (raw === undefined || raw === null || raw === '') {
+      return null
+    }
+    const num = Number(raw)
+    if (!Number.isInteger(num) || num < 1 || num > 99) {
+      return null
+    }
+    return num
+  }
+
+  _filterBySoftUsageThreshold(accounts, nurtureConfig = null, nowMs = Date.now()) {
+    if (!Array.isArray(accounts) || accounts.length <= 1) {
+      return accounts
+    }
+
+    const underThreshold = accounts.filter((account) => {
+      const threshold = this._resolveSwitchAtUsagePercent(account, nurtureConfig)
+      if (threshold === null) {
+        return true
+      }
+      const util = this._extractAccountLiveUtilization(account, nowMs)
+      if (util === null) {
+        return true
+      }
+      return util < threshold
+    })
+
+    return underThreshold.length > 0 ? underThreshold : accounts
+  }
+
+  _sortAccountsWithHeadroomTieBreak(accounts, nowMs = Date.now()) {
+    const baseSorted = sortAccountsByPriority(accounts)
+    if (!Array.isArray(baseSorted) || baseSorted.length <= 1) {
+      return baseSorted
+    }
+
+    const utilByAccount = new Map()
+    let numericCount = 0
+    for (const acc of baseSorted) {
+      const util = this._extractAccountLiveUtilization(acc, nowMs)
+      utilByAccount.set(acc, util)
+      if (util !== null) {
+        numericCount += 1
+      }
+    }
+    if (numericCount < 2) {
+      return baseSorted
+    }
+
+    const result = []
+    let idx = 0
+    while (idx < baseSorted.length) {
+      const groupPriority = parseInt(baseSorted[idx].priority, 10) || 50
+      let end = idx + 1
+      while (
+        end < baseSorted.length &&
+        (parseInt(baseSorted[end].priority, 10) || 50) === groupPriority
+      ) {
+        end += 1
+      }
+
+      const group = baseSorted.slice(idx, end)
+      const numericPositions = []
+      const numericItems = []
+      for (let i = 0; i < group.length; i += 1) {
+        if (utilByAccount.get(group[i]) !== null) {
+          numericPositions.push(i)
+          numericItems.push(group[i])
+        }
+      }
+
+      if (numericItems.length >= 2) {
+        // Greedy <5pp headroom tiers preserve baseSorted (lastUsedAt LRU) order within each <5pp band
+        // while strictly preferring accounts with >=5pp lower live utilization without sort cycles.
+        const remaining = [...numericItems]
+        const orderedNumeric = []
+        while (remaining.length > 0) {
+          let bandMin = Infinity
+          for (const candidate of remaining) {
+            const u = utilByAccount.get(candidate)
+            if (u < bandMin) {
+              bandMin = u
+            }
+          }
+          const nextRemaining = []
+          for (const candidate of remaining) {
+            if (utilByAccount.get(candidate) - bandMin < HEADROOM_TIE_BREAK_MIN_DIFF_PERCENT) {
+              orderedNumeric.push(candidate)
+            } else {
+              nextRemaining.push(candidate)
+            }
+          }
+          remaining.splice(0, remaining.length, ...nextRemaining)
+        }
+        for (let i = 0; i < numericPositions.length; i += 1) {
+          group[numericPositions[i]] = orderedNumeric[i]
+        }
+      }
+
+      result.push(...group)
+      idx = end
+    }
+
+    return result
   }
 
   async isNurtureBlocked(accountId) {
@@ -390,7 +611,12 @@ class UnifiedClaudeScheduler {
             effectiveModel,
             vendor === 'ccr',
             requestPlatform,
-            excludeAccountIds
+            excludeAccountIds,
+            {
+              apiKeyId: apiKeyData?.id || null,
+              isStream: options?.isStream,
+              isCountTokens: options?.isCountTokens
+            }
           )
         }
 
@@ -485,6 +711,26 @@ class UnifiedClaudeScheduler {
               throw dedicatedUnavailableError('not_schedulable')
             }
           } else {
+            if (options?.isStream === false && !options?.isCountTokens) {
+              const eligibility = await claudeAntiDistillationService.checkAccountEligibility({
+                account: boundAccount,
+                apiKeyId: apiKeyData?.id || null,
+                model: effectiveModel,
+                isStream: options.isStream,
+                isCountTokens: options.isCountTokens
+              })
+              if (!eligibility.eligible) {
+                if (eligibility.reason === 'anti_distillation_paused') {
+                  this._throwAllRateLimitedError({
+                    nonNurtureExcludedCount: 1,
+                    earliestRecoveryAtMs: eligibility.recoverableUntilMs
+                  })
+                }
+                if (!allowDedicatedFallback) {
+                  throw dedicatedUnavailableError(eligibility.reason)
+                }
+              }
+            }
             logger.info(
               `🎯 Using bound dedicated Claude OAuth account: ${boundAccount.name} (${apiKeyData.claudeAccountId}) for API key ${apiKeyData.name}`
             )
@@ -589,7 +835,12 @@ class UnifiedClaudeScheduler {
             const isAvailable = await this._isAccountAvailable(
               mappedAccount.accountId,
               mappedAccount.accountType,
-              effectiveModel
+              effectiveModel,
+              {
+                apiKeyId: apiKeyData?.id || null,
+                isStream: options?.isStream,
+                isCountTokens: options?.isCountTokens
+              }
             )
             if (isAvailable) {
               // 🚀 智能会话续期：剩余时间少于14天时自动续期到15天（续期正确的 unified 映射键）
@@ -613,7 +864,8 @@ class UnifiedClaudeScheduler {
         apiKeyData,
         effectiveModel,
         false, // 仅前缀才走 CCR：默认池不包含 CCR 账户
-        excludeAccountIds
+        excludeAccountIds,
+        options
       )
 
       if (availableAccounts.length === 0) {
@@ -628,9 +880,11 @@ class UnifiedClaudeScheduler {
         }
       }
 
-      // 按优先级和最后使用时间排序
+      // 按平台亲和、软轮换阈值、优先级与余量（>=5pp tie-break / LRU）排序
+      const nurtureConfig = await this._loadNurtureConfigSafe()
       const platformAccounts = this._preferSamePlatform(availableAccounts, requestPlatform)
-      const sortedAccounts = sortAccountsByPriority(platformAccounts)
+      const softFilteredAccounts = this._filterBySoftUsageThreshold(platformAccounts, nurtureConfig)
+      const sortedAccounts = this._sortAccountsWithHeadroomTieBreak(softFilteredAccounts)
 
       // 选择第一个账户
       const selectedAccount = sortedAccounts[0]
@@ -666,7 +920,8 @@ class UnifiedClaudeScheduler {
     apiKeyData,
     requestedModel = null,
     includeCcr = false,
-    excludeAccountIds = new Set()
+    excludeAccountIds = new Set(),
+    options = {}
   ) {
     const availableAccounts = []
     let nurtureBlockedCount = 0
@@ -852,6 +1107,10 @@ class UnifiedClaudeScheduler {
     }
 
     // 获取官方Claude账户（共享池）
+    const enforceAntiDistillation = options?.isStream === false && !options?.isCountTokens
+    const nurtureConfigForEligibility = enforceAntiDistillation
+      ? await this._loadNurtureConfigSafe()
+      : null
     const claudeAccounts = await redis.getAllClaudeAccounts()
     for (const account of claudeAccounts) {
       if (excludeAccountIds.has(account.id)) {
@@ -877,11 +1136,7 @@ class UnifiedClaudeScheduler {
             nonNurtureExcludedCount += 1
             trackRecoverableUntil(this._accountRecoverableUntilMs(account))
             logger.debug(
-              'auto-stopped by rate limit, waiting for reset: ' +
-                account.name +
-                ' (' +
-                account.id +
-                ')'
+              `auto-stopped by rate limit, waiting for reset: ${account.name} (${account.id})`
             )
           } else if (
             account.fiveHourAutoStopped === 'true' ||
@@ -956,6 +1211,27 @@ class UnifiedClaudeScheduler {
             )
             logger.info(
               `🚫 Skipping account ${account.name} (${account.id}) due to active ${requestedModelFamily} limit`
+            )
+            continue
+          }
+        }
+
+        if (enforceAntiDistillation) {
+          const eligibility = await claudeAntiDistillationService.checkAccountEligibility({
+            account,
+            apiKeyId: apiKeyData?.id || null,
+            model: requestedModel,
+            isStream: options.isStream,
+            isCountTokens: options.isCountTokens,
+            nurtureConfig: nurtureConfigForEligibility
+          })
+          if (!eligibility.eligible) {
+            if (eligibility.reason === 'anti_distillation_paused') {
+              nonNurtureExcludedCount += 1
+              trackRecoverableUntil(eligibility.recoverableUntilMs)
+            }
+            logger.info(
+              `🛡️ Skipping account ${account.name} (${account.id}) for non-stream request: ${eligibility.reason}`
             )
             continue
           }
@@ -1350,7 +1626,7 @@ class UnifiedClaudeScheduler {
   }
 
   // 🔍 检查账户是否可用
-  async _isAccountAvailable(accountId, accountType, requestedModel = null) {
+  async _isAccountAvailable(accountId, accountType, requestedModel = null, options = {}) {
     try {
       if (accountType === 'claude-official') {
         const account = await redis.getClaudeAccount(accountId)
@@ -1406,6 +1682,22 @@ class UnifiedClaudeScheduler {
           if (isModelRateLimited) {
             logger.info(
               `🚫 Account ${accountId} skipped due to active ${sessionModelFamily} limit (session check)`
+            )
+            return false
+          }
+        }
+
+        if (options?.isStream === false && !options?.isCountTokens) {
+          const eligibility = await claudeAntiDistillationService.checkAccountEligibility({
+            account,
+            apiKeyId: options?.apiKeyId || null,
+            model: requestedModel,
+            isStream: options.isStream,
+            isCountTokens: options.isCountTokens
+          })
+          if (!eligibility.eligible) {
+            logger.info(
+              `🛡️ Account ${accountId} ineligible for sticky non-stream session: ${eligibility.reason}`
             )
             return false
           }
@@ -1850,7 +2142,8 @@ class UnifiedClaudeScheduler {
     requestedModel = null,
     allowCcr = false,
     requestPlatform = 'unknown',
-    excludeAccountIds = new Set()
+    excludeAccountIds = new Set(),
+    options = {}
   ) {
     excludeAccountIds = normalizeExcludeAccountIds(
       excludeAccountIds instanceof Set ? [...excludeAccountIds] : excludeAccountIds
@@ -1880,7 +2173,8 @@ class UnifiedClaudeScheduler {
               const isAvailable = await this._isAccountAvailable(
                 mappedAccount.accountId,
                 mappedAccount.accountType,
-                requestedModel
+                requestedModel,
+                options
               )
               if (isAvailable) {
                 // 🚀 智能会话续期：续期 unified 映射键
@@ -1922,6 +2216,8 @@ class UnifiedClaudeScheduler {
       }
       // 请求模型所属的限流家族（opus/sonnet/haiku/fable）
       const requestedModelFamily = getRateLimitModelFamily(requestedModel)
+      const enforceGroupAntiDistillation = options?.isStream === false && !options?.isCountTokens
+      const nurtureConfig = await this._loadNurtureConfigSafe()
 
       // 获取所有成员账户的详细信息
       for (const memberId of memberIds) {
@@ -2064,6 +2360,27 @@ class UnifiedClaudeScheduler {
             }
           }
 
+          if (accountType === 'claude-official' && enforceGroupAntiDistillation) {
+            const eligibility = await claudeAntiDistillationService.checkAccountEligibility({
+              account,
+              apiKeyId: options?.apiKeyId || null,
+              model: requestedModel,
+              isStream: options.isStream,
+              isCountTokens: options.isCountTokens,
+              nurtureConfig
+            })
+            if (!eligibility.eligible) {
+              if (eligibility.reason === 'anti_distillation_paused') {
+                nonNurtureExcludedCount += 1
+                trackRecoverableUntil(eligibility.recoverableUntilMs)
+              }
+              logger.info(
+                `🛡️ Skipping group member ${account.name} (${account.id}) for non-stream request: ${eligibility.reason}`
+              )
+              continue
+            }
+          }
+
           // 🔒 检查 Claude Console 账户的并发限制
           if (accountType === 'claude-console' && account.maxConcurrentTasks > 0) {
             const currentConcurrency = await redis.getConsoleAccountConcurrency(account.id)
@@ -2113,9 +2430,10 @@ class UnifiedClaudeScheduler {
         this._throwNoAvailableAccountsError(`no schedulable member in group ${group.name}`)
       }
 
-      // 使用现有的优先级排序逻辑
+      // 按平台亲和、软轮换阈值、优先级与余量（>=5pp tie-break / LRU）排序
       const platformAccounts = this._preferSamePlatform(availableAccounts, requestPlatform)
-      const sortedAccounts = sortAccountsByPriority(platformAccounts)
+      const softFilteredAccounts = this._filterBySoftUsageThreshold(platformAccounts, nurtureConfig)
+      const sortedAccounts = this._sortAccountsWithHeadroomTieBreak(softFilteredAccounts)
 
       // 选择第一个账户
       const selectedAccount = sortedAccounts[0]

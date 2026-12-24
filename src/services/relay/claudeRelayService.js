@@ -41,6 +41,7 @@ const {
   redactSafeguardEvidence
 } = require('../../utils/claudeSafeguardDetector')
 const claudeSafeguardService = require('../claudeSafeguardService')
+const claudeAntiDistillationService = require('../claudeAntiDistillationService')
 const {
   rejectsTemperature,
   adaptClaude55Thinking,
@@ -1521,6 +1522,9 @@ class ClaudeRelayService {
       }
 
       // 选择可用的Claude账户（支持专属绑定和sticky会话）
+      const isCountTokensRequest = Boolean(
+        options.customPath === '/v1/messages/count_tokens' || options.skipUsageRecord
+      )
       let accountSelection
       try {
         accountSelection = await unifiedClaudeScheduler.selectAccountForApiKey(
@@ -1529,7 +1533,11 @@ class ClaudeRelayService {
           requestBody.model,
           null,
           clientHeaders,
-          { excludeAccountIds: options.excludeAccountIds || [] }
+          {
+            excludeAccountIds: options.excludeAccountIds || [],
+            isStream: false,
+            isCountTokens: isCountTokensRequest
+          }
         )
       } catch (error) {
         if (Number(options.accountFailoverAttempt || 0) > 0) {
@@ -2355,6 +2363,18 @@ class ClaudeRelayService {
 
       if (responseBody && responseBody.usage) {
         const { usage } = responseBody
+        if (response.statusCode === 200 || response.statusCode === 201) {
+          await claudeAntiDistillationService.observeNonStreamUsage({
+            apiKeyData,
+            account,
+            accountId,
+            accountType,
+            model: requestBody?.model,
+            isStream: false,
+            isCountTokens: isCountTokensRequest,
+            usage
+          })
+        }
         // 打印原始usage数据为JSON字符串
         logger.info(
           `📊 === Non-Stream Request Usage Summary === Model: ${requestBody.model}, Usage: ${JSON.stringify(usage)}`
@@ -3870,7 +3890,10 @@ class ClaudeRelayService {
           requestBody.model,
           null,
           clientHeaders,
-          { excludeAccountIds: options.excludeAccountIds || [] }
+          {
+            excludeAccountIds: options.excludeAccountIds || [],
+            isStream: true
+          }
         )
       } catch (error) {
         if (Number(options.accountFailoverAttempt || 0) > 0) {

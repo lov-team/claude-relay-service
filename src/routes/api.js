@@ -438,7 +438,8 @@ async function handleMessagesRequest(req, res) {
           sessionHash,
           requestedModel,
           forcedAccount,
-          req.headers
+          req.headers,
+          { isStream: true }
         )
         ;({ accountId, accountType } = selection)
       } catch (error) {
@@ -1159,7 +1160,8 @@ async function handleMessagesRequest(req, res) {
           sessionHash,
           requestedModel,
           forcedAccountNonStream,
-          req.headers
+          req.headers,
+          { isStream: false }
         )
         ;({ accountId, accountType } = selection)
       } catch (error) {
@@ -1862,7 +1864,8 @@ router.post('/v1/messages/count_tokens', authenticateApiKey, async (req, res) =>
       sessionHash,
       requestedModel,
       null,
-      req.headers
+      req.headers,
+      { isStream: false, isCountTokens: true }
     )
 
     if (accountType === 'ccr') {

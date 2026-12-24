@@ -319,7 +319,8 @@ async function handleChatCompletion(req, res, apiKeyData) {
         sessionHash,
         claudeRequest.model,
         null,
-        req.headers
+        req.headers,
+        { isStream: Boolean(claudeRequest.stream) }
       )
     } catch (error) {
       if (error.code === 'CLAUDE_DEDICATED_RATE_LIMITED') {

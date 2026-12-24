@@ -4,6 +4,13 @@ const { DEFAULT_CLAUDE_TRAFFIC_GUARDRAILS } = require('./claudeTrafficGuardrail'
 const WINDOW_MS = 7 * 24 * 60 * 60 * 1000
 const MAX_CAP_PERCENT = 90
 
+const DEFAULT_ANTI_DISTILLATION_CONFIG = Object.freeze({
+  enabled: true,
+  windowSize: 20,
+  zeroCacheThreshold: 18,
+  pauseMinutes: 15
+})
+
 const buildDayPlan = (day, rpm, fiveHour, sevenDay, localRequests) => ({
   day,
   rpm,
@@ -74,6 +81,8 @@ const DEFAULT_ACCOUNT_NURTURE_CONFIG = {
     revoked: []
   },
   trafficGuardrails: { ...DEFAULT_CLAUDE_TRAFFIC_GUARDRAILS },
+  antiDistillation: { ...DEFAULT_ANTI_DISTILLATION_CONFIG },
+  switchAtUsagePercent: null,
   proDayPlans: DEFAULT_PRO_DAY_PLANS,
   maxDayPlans: DEFAULT_MAX_DAY_PLANS,
   max20xDayPlans: DEFAULT_MAX_DAY_PLANS.map((plan) => ({
@@ -315,6 +324,51 @@ function normalizeAccountNurtureConfig(input = {}) {
     )
   }
 
+  const antiDistillationInput = {
+    ...DEFAULT_ANTI_DISTILLATION_CONFIG,
+    ...(merged.antiDistillation || {})
+  }
+  const antiDistillationWindowSize = normalizeIntegerRange(
+    antiDistillationInput.windowSize,
+    DEFAULT_ANTI_DISTILLATION_CONFIG.windowSize,
+    2,
+    200,
+    'antiDistillation.windowSize'
+  )
+  const antiDistillation = {
+    enabled: antiDistillationInput.enabled !== false && antiDistillationInput.enabled !== 'false',
+    windowSize: antiDistillationWindowSize,
+    zeroCacheThreshold: normalizeIntegerRange(
+      antiDistillationInput.zeroCacheThreshold,
+      Math.min(DEFAULT_ANTI_DISTILLATION_CONFIG.zeroCacheThreshold, antiDistillationWindowSize),
+      1,
+      antiDistillationWindowSize,
+      'antiDistillation.zeroCacheThreshold'
+    ),
+    pauseMinutes: normalizeIntegerRange(
+      antiDistillationInput.pauseMinutes,
+      DEFAULT_ANTI_DISTILLATION_CONFIG.pauseMinutes,
+      1,
+      1440,
+      'antiDistillation.pauseMinutes'
+    )
+  }
+
+  let switchAtUsagePercent = null
+  if (
+    merged.switchAtUsagePercent !== null &&
+    merged.switchAtUsagePercent !== undefined &&
+    merged.switchAtUsagePercent !== ''
+  ) {
+    switchAtUsagePercent = normalizeIntegerRange(
+      merged.switchAtUsagePercent,
+      null,
+      1,
+      99,
+      'switchAtUsagePercent'
+    )
+  }
+
   return {
     enabled,
     defaultEnabledForNewPro,
@@ -327,6 +381,8 @@ function normalizeAccountNurtureConfig(input = {}) {
     steadyCaps,
     oauthErrorPatterns,
     trafficGuardrails,
+    antiDistillation,
+    switchAtUsagePercent,
     ...dayPlans,
     rateLimitCooldowns,
     updatedAt: merged.updatedAt || null,
@@ -394,7 +450,9 @@ function getNurtureRateLimitCooldownSeconds(config, account) {
   const tier =
     getNurtureTier(account) || (account?.nurtureTier === 'max5x' ? 'max' : account?.nurtureTier)
   const cooldowns = config.rateLimitCooldowns?.[tier]
-  if (!cooldowns) return null
+  if (!cooldowns) {
+    return null
+  }
   const day = Number.parseInt(account.nurtureDayIndex, 10)
   const index =
     account.nurturePhase === 'steady'
@@ -524,6 +582,7 @@ module.exports = {
   WINDOW_MS,
   DAY_MS,
   MAX_CAP_PERCENT,
+  DEFAULT_ANTI_DISTILLATION_CONFIG,
   DEFAULT_ACCOUNT_NURTURE_CONFIG,
   cloneDefaultConfig,
   normalizeAccountNurtureConfig,
