@@ -1865,22 +1865,40 @@ class ClaudeAccountService {
       // 使用独立的限流自动停止标记，避免与其他自动停止冲突
       updatedAccountData.rateLimitAutoStopped = 'true'
 
-      // 将Unix时间戳（秒）转换为毫秒并创建Date对象
+      // 将Unix时间戳（秒）转换为毫秒并创建Date对象；若已有更长的未过期冷却则单调保留
       const resetTime = new Date(rateLimitResetTimestamp * 1000)
-      updatedAccountData.rateLimitEndAt = await this._getNurtureRateLimitEndAt(
+      const computedEndAt = await this._getNurtureRateLimitEndAt(
         accountData,
         rateLimitResetTimestamp
       )
+      const computedEndMs = computedEndAt ? Date.parse(computedEndAt) : resetTime.getTime()
+      const existingEndMs = Date.parse(accountData.rateLimitEndAt || '')
+      const nowMs = Date.now()
+      const preserveExistingEnd =
+        Number.isFinite(existingEndMs) &&
+        existingEndMs > nowMs &&
+        (!Number.isFinite(computedEndMs) || existingEndMs > computedEndMs)
+      const effectiveResetTime = preserveExistingEnd ? new Date(existingEndMs) : resetTime
+      updatedAccountData.rateLimitEndAt = preserveExistingEnd
+        ? new Date(existingEndMs).toISOString()
+        : computedEndAt
 
-      // 计算当前会话窗口的开始时间（重置时间减去5小时）
-      const windowStartTime = new Date(resetTime.getTime() - 5 * 60 * 60 * 1000)
+      // 计算当前会话窗口的开始时间（重置时间减去5小时）；与保留的更长冷却同步
+      const existingWindowEndMs = Date.parse(accountData.sessionWindowEnd || '')
+      const effectiveWindowEnd =
+        preserveExistingEnd &&
+        Number.isFinite(existingWindowEndMs) &&
+        existingWindowEndMs >= existingEndMs
+          ? new Date(existingWindowEndMs)
+          : effectiveResetTime
+      const windowStartTime = new Date(effectiveWindowEnd.getTime() - 5 * 60 * 60 * 1000)
       updatedAccountData.sessionWindowStart = windowStartTime.toISOString()
-      updatedAccountData.sessionWindowEnd = resetTime.toISOString()
+      updatedAccountData.sessionWindowEnd = effectiveWindowEnd.toISOString()
 
       const now = new Date()
-      const minutesUntilEnd = Math.ceil((resetTime - now) / (1000 * 60))
+      const minutesUntilEnd = Math.ceil((effectiveResetTime - now) / (1000 * 60))
       logger.warn(
-        `🚫 Account marked as rate limited with accurate reset time: ${accountData.name} (${accountId}) - ${minutesUntilEnd} minutes remaining until ${resetTime.toISOString()}`
+        `🚫 Account marked as rate limited with accurate reset time: ${accountData.name} (${accountId}) - ${minutesUntilEnd} minutes remaining until ${effectiveResetTime.toISOString()}`
       )
 
       await redis.setClaudeAccount(accountId, updatedAccountData)
@@ -1954,7 +1972,16 @@ class ClaudeAccountService {
         rateLimitResetTimestamp
       )
       if (rateLimitEndAt) {
-        const resetTime = new Date(rateLimitEndAt)
+        const computedEndMs = Date.parse(rateLimitEndAt)
+        const existingEndMs = Date.parse(accountData[endField] || '')
+        const nowMs = Date.now()
+        const effectiveEndMs =
+          Number.isFinite(existingEndMs) &&
+          existingEndMs > nowMs &&
+          (!Number.isFinite(computedEndMs) || existingEndMs > computedEndMs)
+            ? existingEndMs
+            : computedEndMs
+        const resetTime = new Date(effectiveEndMs)
         updatedAccountData[endField] = resetTime.toISOString()
         logger.warn(
           `🚫 Account ${accountData.name} (${accountId}) reached ${family} model cap, resets at ${resetTime.toISOString()}`

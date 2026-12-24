@@ -8,6 +8,7 @@ const TEMPERATURE_REJECTING_FAMILIES = [
   'claude-opus-4-7',
   'claude-opus-4-8',
   'claude-opus-5-5',
+  'claude-opus-5-6',
   'claude-fable-5-2',
   'claude-mythos-5-2'
 ]
@@ -16,8 +17,19 @@ const SIGNED_THINKING_55_FAMILIES = [
   'claude-opus-5-5',
   'claude-sonnet-5-5',
   'claude-haiku-5-5',
+  'claude-opus-5-6',
+  'claude-sonnet-5-6',
   'claude-fable-5-2',
   'claude-mythos-5-2'
+]
+
+const TOOLSET_20260801_TYPES = new Set(['computer_toolset_20260801', 'browser_toolset_20260801'])
+
+const TOOLSET_STREAMING_BETA_INCOMPATIBLE_FAMILIES = [
+  'claude-sonnet-5-5',
+  'claude-haiku-5-5',
+  'claude-opus-5-6',
+  'claude-sonnet-5-6'
 ]
 
 function normalizeClaudeModelId(model) {
@@ -47,14 +59,20 @@ function normalizeClaudeModelId(model) {
   if (id.endsWith('-thinking')) {
     id = id.slice(0, -'-thinking'.length)
   }
-  if (id === 'claude-opus-5.5') {
-    return 'claude-opus-5-5'
+  if (id === 'claude-opus-5.5' || id.startsWith('claude-opus-5.5-')) {
+    return `claude-opus-5-5${id.slice('claude-opus-5.5'.length)}`
   }
-  if (id === 'claude-sonnet-5.5') {
-    return 'claude-sonnet-5-5'
+  if (id === 'claude-sonnet-5.5' || id.startsWith('claude-sonnet-5.5-')) {
+    return `claude-sonnet-5-5${id.slice('claude-sonnet-5.5'.length)}`
   }
-  if (id === 'claude-haiku-5.5') {
-    return 'claude-haiku-5-5'
+  if (id === 'claude-haiku-5.5' || id.startsWith('claude-haiku-5.5-')) {
+    return `claude-haiku-5-5${id.slice('claude-haiku-5.5'.length)}`
+  }
+  if (id === 'claude-opus-5.6' || id.startsWith('claude-opus-5.6-')) {
+    return `claude-opus-5-6${id.slice('claude-opus-5.6'.length)}`
+  }
+  if (id === 'claude-sonnet-5.6' || id.startsWith('claude-sonnet-5.6-')) {
+    return `claude-sonnet-5-6${id.slice('claude-sonnet-5.6'.length)}`
   }
   return id
 }
@@ -169,6 +187,23 @@ function isClaudeCodeCompactionRequest(body) {
   return false
 }
 
+function shouldStripFineGrainedToolStreamingBeta(model, body) {
+  const effectiveModel = model || body?.model
+  const id = normalizeClaudeModelId(effectiveModel)
+  if (!id) {
+    return false
+  }
+  if (
+    !TOOLSET_STREAMING_BETA_INCOMPATIBLE_FAMILIES.some((family) => matchesModelFamily(id, family))
+  ) {
+    return false
+  }
+  if (!Array.isArray(body?.tools)) {
+    return false
+  }
+  return body.tools.some((tool) => tool && TOOLSET_20260801_TYPES.has(tool.type))
+}
+
 module.exports = {
   CLAUDE_CODE_COMPACT_PREAMBLE,
   OPENCODE_SYSTEM_SENTENCE,
@@ -179,5 +214,6 @@ module.exports = {
   isSonnet55Model,
   adaptClaude55Thinking,
   sanitizeOpenCodeSystemPrompt,
-  isClaudeCodeCompactionRequest
+  isClaudeCodeCompactionRequest,
+  shouldStripFineGrainedToolStreamingBeta
 }

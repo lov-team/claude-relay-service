@@ -3,7 +3,51 @@
  * 处理 OpenAI API 格式与 Claude API 格式之间的转换
  */
 
+const crypto = require('crypto')
 const logger = require('../utils/logger')
+const metadataUserIdHelper = require('../utils/metadataUserIdHelper')
+
+const SESSION_HEADER_NAMES = [
+  'x-claude-code-session-id',
+  'x-session-id',
+  'session-id',
+  'conversation-id'
+]
+const LEADING_THINKING_TAG_RE = /^(?:\s*<thinking>[\s\S]*?<\/thinking>\s*)+/i
+
+function deterministicUuidV4(seed) {
+  const digest = crypto.createHash('sha256').update(String(seed)).digest()
+  const bytes = Buffer.from(digest.subarray(0, 16))
+  bytes[6] = (bytes[6] & 0x0f) | 0x40
+  bytes[8] = (bytes[8] & 0x3f) | 0x80
+  const hex = Array.from(bytes)
+    .map((byte) => byte.toString(16).padStart(2, '0'))
+    .join('')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+}
+
+function getCaseInsensitiveHeader(headers, targetName) {
+  if (!headers || typeof headers !== 'object') {
+    return ''
+  }
+  const lowerTarget = targetName.toLowerCase()
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === lowerTarget && typeof headers[key] === 'string') {
+      const trimmed = headers[key].trim()
+      if (trimmed) {
+        return trimmed
+      }
+    }
+  }
+  return ''
+}
+
+function stripLeadingThinkingText(text) {
+  if (typeof text !== 'string') {
+    return ''
+  }
+  return text.replace(LEADING_THINKING_TAG_RE, '')
+}
 
 class OpenAIToClaudeConverter {
   constructor() {
@@ -19,9 +63,10 @@ class OpenAIToClaudeConverter {
   /**
    * 将 OpenAI 请求格式转换为 Claude 格式
    * @param {Object} openaiRequest - OpenAI 格式的请求
+   * @param {Object} [options] - 可选上下文（如 clientHeaders）
    * @returns {Object} Claude 格式的请求
    */
-  convertRequest(openaiRequest) {
+  convertRequest(openaiRequest, options = {}) {
     const claudeRequest = {
       model: openaiRequest.model, // 直接使用提供的模型名，不进行映射
       messages: this._convertMessages(openaiRequest.messages),
@@ -29,6 +74,30 @@ class OpenAIToClaudeConverter {
       temperature: openaiRequest.temperature,
       top_p: openaiRequest.top_p,
       stream: openaiRequest.stream || false
+    }
+
+    if (openaiRequest.metadata && typeof openaiRequest.metadata === 'object') {
+      claudeRequest.metadata = { ...openaiRequest.metadata }
+    }
+
+    if (!claudeRequest.metadata?.user_id) {
+      const sessionSeed = this._extractSessionSeed(openaiRequest, options?.clientHeaders)
+      if (sessionSeed) {
+        const deviceId = crypto
+          .createHash('sha256')
+          .update(`openai-claude-device:${sessionSeed}`)
+          .digest('hex')
+        const sessionId = deterministicUuidV4(`openai-claude-session:${sessionSeed}`)
+        claudeRequest.metadata = {
+          ...(claudeRequest.metadata || {}),
+          user_id: metadataUserIdHelper.build({
+            deviceId,
+            accountUuid: '',
+            sessionId,
+            isJsonFormat: true
+          })
+        }
+      }
     }
 
     // 定义 Claude Code 的默认系统提示词
@@ -178,57 +247,113 @@ class OpenAIToClaudeConverter {
     return systemMessages.map((msg) => msg.content).join('\n\n')
   }
 
+  _extractSessionSeed(openaiRequest, clientHeaders) {
+    for (const headerName of SESSION_HEADER_NAMES) {
+      const value = getCaseInsensitiveHeader(clientHeaders, headerName)
+      if (value) {
+        return value
+      }
+    }
+    if (typeof openaiRequest?.user === 'string' && openaiRequest.user.trim()) {
+      return openaiRequest.user.trim()
+    }
+    return ''
+  }
+
   /**
    * 转换消息格式
    */
   _convertMessages(messages) {
     const claudeMessages = []
+    if (!Array.isArray(messages)) {
+      return claudeMessages
+    }
 
     for (const msg of messages) {
+      if (!msg) {
+        continue
+      }
       // 跳过系统消息（已经在 system 字段处理）
       if (msg.role === 'system') {
         continue
       }
 
-      // 转换角色名称
+      // 处理工具响应（不注入或剥离 assistant 推理前缀）
+      if (msg.role === 'tool') {
+        claudeMessages.push({
+          role: 'user',
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: msg.tool_call_id,
+              content: msg.content
+            }
+          ]
+        })
+        continue
+      }
+
+      // 转换角色名称（决不透传 msg.reasoning_content 或 msg.reasoning）
       const role = msg.role === 'user' ? 'user' : 'assistant'
+      const isAssistant = role === 'assistant'
+      const hasToolCalls = Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0
 
       // 转换消息内容
       const { content: rawContent } = msg
       let content
 
       if (typeof rawContent === 'string') {
-        content = rawContent
+        content = isAssistant ? stripLeadingThinkingText(rawContent) : rawContent
       } else if (Array.isArray(rawContent)) {
-        // 处理多模态内容
-        content = this._convertMultimodalContent(rawContent)
+        const convertedBlocks = this._convertMultimodalContent(rawContent)
+        if (isAssistant) {
+          let strippedLeading = false
+          content = convertedBlocks
+            .map((block) => {
+              if (
+                !strippedLeading &&
+                block &&
+                block.type === 'text' &&
+                typeof block.text === 'string'
+              ) {
+                strippedLeading = true
+                return { ...block, text: stripLeadingThinkingText(block.text) }
+              }
+              return block
+            })
+            .filter((block) => !(block && block.type === 'text' && block.text === ''))
+        } else {
+          content = convertedBlocks
+        }
+      } else if (rawContent === null || rawContent === undefined) {
+        content = ''
       } else {
         content = JSON.stringify(rawContent)
       }
 
-      const claudeMsg = {
+      // 处理工具调用
+      if (hasToolCalls) {
+        const toolUseBlocks = this._convertToolCalls(msg.tool_calls)
+        if (typeof content === 'string' && content.trim()) {
+          content = [{ type: 'text', text: content }, ...toolUseBlocks]
+        } else if (Array.isArray(content) && content.length > 0) {
+          content = [...content, ...toolUseBlocks]
+        } else {
+          content = toolUseBlocks
+        }
+      } else if (isAssistant) {
+        // 无 tool_calls 时避免 assistant 空文本触发上游 400
+        if (typeof content === 'string' && content.length === 0) {
+          content = '...'
+        } else if (Array.isArray(content) && content.length === 0) {
+          content = [{ type: 'text', text: '...' }]
+        }
+      }
+
+      claudeMessages.push({
         role,
         content
-      }
-
-      // 处理工具调用
-      if (msg.tool_calls) {
-        claudeMsg.content = this._convertToolCalls(msg.tool_calls)
-      }
-
-      // 处理工具响应
-      if (msg.role === 'tool') {
-        claudeMsg.role = 'user'
-        claudeMsg.content = [
-          {
-            type: 'tool_result',
-            tool_use_id: msg.tool_call_id,
-            content: msg.content
-          }
-        ]
-      }
-
-      claudeMessages.push(claudeMsg)
+      })
     }
 
     return claudeMessages

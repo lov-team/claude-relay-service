@@ -289,7 +289,9 @@ async function handleChatCompletion(req, res, apiKeyData) {
     })
 
     // 转换 OpenAI 请求为 Claude 格式
-    const claudeRequest = openaiToClaude.convertRequest(req.body)
+    const claudeRequest = openaiToClaude.convertRequest(req.body, {
+      clientHeaders: req.headers
+    })
     claudeRequest.model = normalizeClaudeModelAlias(claudeRequest.model)
 
     // 模型限制（黑名单）：命中受限模型则拒绝

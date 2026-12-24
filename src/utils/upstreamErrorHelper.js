@@ -395,11 +395,27 @@ const markTempUnavailable = async (
         logger.warn(`Failed to resolve nurture 429 cooldown for ${accountId}: ${error.message}`)
       }
     }
+    const redis = getRedis()
+    const client = redis.getClientSafe()
+    if (typeof client?.ttl === 'function') {
+      const existingTtl = await client.ttl(key)
+      if (Number.isFinite(existingTtl) && existingTtl > ttlSeconds) {
+        logger.info(
+          `⏭️ [UpstreamError] Preserving longer existing temp-unavailable TTL (${existingTtl}s > ${ttlSeconds}s) for account ${accountId} (${accountType})`
+        )
+        recordErrorHistory(accountId, accountType, statusCode, errorType, context).catch(() => {})
+        return {
+          success: true,
+          skipped: true,
+          reason: 'existing_longer_cooldown',
+          existingTtl
+        }
+      }
+    }
+
     const markedAtIso = new Date().toISOString()
     const expiresAtIso = new Date(Date.now() + ttlSeconds * 1000).toISOString()
 
-    const redis = getRedis()
-    const client = redis.getClientSafe()
     await client.setex(
       key,
       ttlSeconds,
@@ -477,7 +493,7 @@ const markAccountUnschedulableForLongCooldown = async (
         update.sessionWindowStart = new Date(until.getTime() - 5 * 60 * 60 * 1000).toISOString()
       }
     }
-    const stoppedReason = update.stoppedReason
+    const { stoppedReason } = update
     await redis.setClaudeAccount(accountId, update)
     logger.warn(
       `🚫 [UpstreamError] Account ${accountData.name || accountId} (${accountId}) unschedulable: upstream cooldown ${requestedTtl}s (${statusCode}) exceeds ${LONG_COOLDOWN_UNSCHEDULABLE_SECONDS}s, recovers at ${untilIso}`
