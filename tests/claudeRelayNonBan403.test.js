@@ -694,4 +694,52 @@ describe('Claude relay non-ban HTTP 403 handling', () => {
     )
     expect(upstreamErrorHelper.markTempUnavailable).not.toHaveBeenCalled()
   })
+
+  test('propagates mid-flight upstream errors from a selected failover account instead of treating them as pool exhaustion', async () => {
+    const firstAccountId = 'acct-failover-1'
+    const secondAccountId = 'acct-failover-2'
+    const responseStream = createMockResponseStream()
+    const badRequestBody = JSON.stringify({
+      type: 'error',
+      error: {
+        type: 'invalid_request_error',
+        message: 'messages: final assistant content cannot end with trailing whitespace'
+      }
+    })
+
+    unifiedClaudeScheduler.selectAccountForApiKey
+      .mockResolvedValueOnce({ accountId: firstAccountId, accountType: 'claude-official' })
+      .mockResolvedValueOnce({ accountId: secondAccountId, accountType: 'claude-official' })
+
+    queueUpstreamResponses([
+      {
+        statusCode: 403,
+        headers: { 'content-type': 'application/json' },
+        body: NON_BAN_403_BODY
+      },
+      {
+        statusCode: 400,
+        headers: { 'content-type': 'application/json' },
+        body: badRequestBody
+      }
+    ])
+
+    await expect(
+      claudeRelayService.relayStreamRequestWithUsageCapture(
+        baseRequestBody,
+        apiKeyData,
+        responseStream,
+        clientHeaders,
+        null
+      )
+    ).rejects.toThrow('Claude API error: 400')
+
+    expect(responseStream.statusCode).toBe(400)
+    expect(JSON.parse(responseStream.getBody())).toMatchObject({
+      type: 'error',
+      error: {
+        type: 'invalid_request_error'
+      }
+    })
+  })
 })

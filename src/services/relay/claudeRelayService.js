@@ -541,6 +541,45 @@ class ClaudeRelayService {
     })
   }
 
+  async _handlePermissionDenied403({
+    accountId,
+    accountType,
+    sessionHash = null,
+    oauthError = {},
+    retryCount = 0,
+    model = null,
+    apiKeyName = null,
+    responseHeaders = null,
+    errorBody = null,
+    isStream = false
+  }) {
+    const streamPrefix = isStream ? '[Stream] ' : ''
+    const retrySuffix = retryCount > 0 ? ` after ${retryCount} retries` : ''
+    const requestId = this._getHeaderValueCaseInsensitive(responseHeaders, 'request-id') || null
+    logger.warn(
+      `🚫 ${streamPrefix}Permission denied (403) detected for account ${accountId}${retrySuffix}, recording history without account cooldown`
+    )
+    await Promise.resolve(
+      upstreamErrorHelper.recordErrorHistory(
+        accountId,
+        accountType,
+        403,
+        oauthError.kind || 'permission_denied',
+        {
+          oauthErrorKind: oauthError.kind || 'permission_denied',
+          oauthErrorCode: oauthError.errorCode || 'CLAUDE_OAUTH_PERMISSION_DENIED',
+          model,
+          apiKeyName,
+          requestId,
+          errorBody
+        }
+      )
+    ).catch(() => {})
+    if (sessionHash) {
+      await Promise.resolve(unifiedClaudeScheduler.clearSessionMapping(sessionHash)).catch(() => {})
+    }
+  }
+
   async _recoverClaudeOAuth401({
     accountId,
     accountType,
@@ -1408,6 +1447,10 @@ class ClaudeRelayService {
           { excludeAccountIds: options.excludeAccountIds || [] }
         )
       } catch (error) {
+        if (Number(options.accountFailoverAttempt || 0) > 0) {
+          error.isFailoverSelectionError = true
+          throw error
+        }
         if (error.code === 'CLAUDE_DEDICATED_RATE_LIMITED') {
           const limitMessage = this._buildStandardRateLimitMessage(error.rateLimitEndAt)
           logger.warn(
@@ -1478,6 +1521,9 @@ class ClaudeRelayService {
                 )
             })
           } catch (failoverError) {
+            if (!failoverError?.isFailoverSelectionError) {
+              throw failoverError
+            }
             logger.warn(
               `⚠️ No healthy account available after nurture block on ${accountId}: ${failoverError.message}`
             )
@@ -1825,33 +1871,25 @@ class ClaudeRelayService {
               oauthErrorCode: oauthError.errorCode
             })
             .catch(() => {})
-          // 清除粘性会话，让后续请求路由到其他账户
           if (sessionHash) {
             await unifiedClaudeScheduler.clearSessionMapping(sessionHash).catch(() => {})
           }
-        }
-        // 检查是否为403状态码（禁止访问，非封禁类）
-        // 注意：如果进行了重试，retryCount > 0；这里的 403 是重试后最终的结果
-        else if (response.statusCode === 403) {
-          logger.error(
-            `🚫 Forbidden error (403) detected for account ${accountId}${retryCount > 0 ? ` after ${retryCount} retries` : ''}, temporarily pausing`
-          )
-          await upstreamErrorHelper
-            .markTempUnavailable(accountId, accountType, 403, null, {
-              oauthErrorKind: oauthError.kind,
-              oauthErrorCode: oauthError.errorCode
-            })
-            .catch(() => {})
-          // 清除粘性会话，让后续请求路由到其他账户
-          if (sessionHash) {
-            await unifiedClaudeScheduler.clearSessionMapping(sessionHash).catch(() => {})
-          }
-        }
-        // 检查是否为529状态码（服务过载）
-        else if (response.statusCode === 529) {
+        } else if (response.statusCode === 403) {
+          await this._handlePermissionDenied403({
+            accountId,
+            accountType,
+            sessionHash,
+            oauthError,
+            retryCount,
+            model: requestBody?.model || null,
+            apiKeyName: apiKeyData?.name || apiKeyData?.id || null,
+            responseHeaders: response.headers,
+            errorBody: response.body,
+            isStream: false
+          })
+        } else if (response.statusCode === 529) {
           logger.warn(`🚫 Overload error (529) detected for account ${accountId}`)
 
-          // 检查是否启用了529错误处理
           if (config.claude.overloadHandling.enabled > 0) {
             try {
               await claudeAccountService.markAccountOverloaded(accountId)
@@ -2118,6 +2156,9 @@ class ClaudeRelayService {
         )
       ) {
         const failoverAttempt = (options.accountFailoverAttempt || 0) + 1
+        const excludeAccountIds = [
+          ...new Set([...(options.excludeAccountIds || []), accountId].filter(Boolean))
+        ]
         logger.warn(
           `🔄 Retrying non-stream request on another account after ${response.statusCode} from ${accountId} (failover ${failoverAttempt}/${SHARED_ACCOUNT_FAILOVER_MAX_ATTEMPTS})`
         )
@@ -2128,10 +2169,12 @@ class ClaudeRelayService {
             clientRequest,
             clientResponse,
             clientHeaders,
-            { ...options, accountFailoverAttempt: failoverAttempt }
+            { ...options, accountFailoverAttempt: failoverAttempt, excludeAccountIds }
           )
         } catch (failoverError) {
-          // 候选池确实耗尽时，保留本次上游的原始错误语义。
+          if (!failoverError?.isFailoverSelectionError) {
+            throw failoverError
+          }
           logger.warn(
             `⚠️ No healthy account available for non-stream failover after ${response.statusCode} from ${accountId}: ${failoverError.message}`
           )
@@ -3623,6 +3666,10 @@ class ClaudeRelayService {
           { excludeAccountIds: options.excludeAccountIds || [] }
         )
       } catch (error) {
+        if (Number(options.accountFailoverAttempt || 0) > 0) {
+          error.isFailoverSelectionError = true
+          throw error
+        }
         if (error.code === 'CLAUDE_DEDICATED_RATE_LIMITED') {
           const limitMessage = this._buildStandardRateLimitMessage(error.rateLimitEndAt)
           if (!responseStream.headersSent) {
@@ -3735,6 +3782,9 @@ class ClaudeRelayService {
                 )
             })
           } catch (failoverError) {
+            if (!failoverError?.isFailoverSelectionError) {
+              throw failoverError
+            }
             logger.warn(
               `⚠️ No healthy account available after stream nurture block on ${accountId}: ${failoverError.message}`
             )
@@ -3917,8 +3967,8 @@ class ClaudeRelayService {
           ...options,
           bodyStoreId,
           isRealClaudeCodeRequest,
-          // 账号级故障切换时需要从最初的请求重新进行账号选择与请求体处理。
           originalRequestBody: requestBody,
+          originalUsageCallback: usageCallback,
           apiKeyData,
           accountFailoverAttempt: options.accountFailoverAttempt || 0
         },
@@ -4230,20 +4280,25 @@ class ClaudeRelayService {
                 requestOptions
               )
             ) {
-              const retried = await this._retryStreamWithAnotherSharedAccount({
-                accountId,
-                accountType,
-                responseStream,
-                clientHeaders,
-                usageCallback,
-                streamTransformer,
-                requestOptions,
-                isDedicatedOfficialAccount,
-                onResponseStart,
-                statusCode: res.statusCode
-              })
-              if (retried) {
-                resolve()
+              try {
+                const retried = await this._retryStreamWithAnotherSharedAccount({
+                  accountId,
+                  accountType,
+                  responseStream,
+                  clientHeaders,
+                  usageCallback,
+                  streamTransformer,
+                  requestOptions,
+                  isDedicatedOfficialAccount,
+                  onResponseStart,
+                  statusCode: res.statusCode
+                })
+                if (retried) {
+                  resolve()
+                  return
+                }
+              } catch (failoverError) {
+                reject(failoverError)
                 return
               }
             }
@@ -4430,28 +4485,26 @@ class ClaudeRelayService {
                   oauthErrorCode: oauthError.errorCode
                 })
                 .catch(() => {})
-              // 清除粘性会话，让后续请求路由到其他账户
               if (sessionHash) {
                 await unifiedClaudeScheduler.clearSessionMapping(sessionHash).catch(() => {})
               }
             } else if (res.statusCode === 403) {
-              logger.error(
-                `🚫 [Stream] Forbidden error (403) detected for account ${accountId}${retryCount > 0 ? ` after ${retryCount} retries` : ''}, temporarily pausing`
-              )
-              await upstreamErrorHelper
-                .markTempUnavailable(accountId, accountType, 403, null, {
-                  oauthErrorKind: oauthError.kind,
-                  oauthErrorCode: oauthError.errorCode
-                })
-                .catch(() => {})
-              // 清除粘性会话，让后续请求路由到其他账户
-              if (sessionHash) {
-                await unifiedClaudeScheduler.clearSessionMapping(sessionHash).catch(() => {})
-              }
+              await this._handlePermissionDenied403({
+                accountId,
+                accountType,
+                sessionHash,
+                oauthError,
+                retryCount,
+                model: requestOptions.originalRequestBody?.model || body?.model || null,
+                apiKeyName:
+                  requestOptions.apiKeyData?.name || requestOptions.apiKeyData?.id || null,
+                responseHeaders: res.headers,
+                errorBody: errorData,
+                isStream: true
+              })
             } else if (res.statusCode === 529) {
               logger.warn(`🚫 [Stream] Overload error (529) detected for account ${accountId}`)
 
-              // 检查是否启用了529错误处理
               if (config.claude.overloadHandling.enabled > 0) {
                 try {
                   await claudeAccountService.markAccountOverloaded(accountId)
@@ -4559,13 +4612,6 @@ class ClaudeRelayService {
               }
             }
 
-            try {
-              // 必须等到完整错误体读取后再处理，才能正确识别封禁类 403，
-              // 也确保重选账号前旧账号已被隔离。
-              await handleErrorResponse()
-            } catch (errorHandlerError) {
-              logger.error('❌ Error in stream error handler:', errorHandlerError)
-            }
             if (
               this._isClaudeCodeCredentialError(errorData) &&
               requestOptions.useRandomizedToolNames !== true &&
@@ -4603,6 +4649,11 @@ class ClaudeRelayService {
               }
               return
             }
+            try {
+              await handleErrorResponse()
+            } catch (errorHandlerError) {
+              logger.error('❌ Error in stream error handler:', errorHandlerError)
+            }
             if (
               this._shouldFailoverToAnotherSharedAccount(
                 res.statusCode,
@@ -4612,20 +4663,25 @@ class ClaudeRelayService {
                 requestOptions
               )
             ) {
-              const retried = await this._retryStreamWithAnotherSharedAccount({
-                accountId,
-                accountType,
-                responseStream,
-                clientHeaders,
-                usageCallback,
-                streamTransformer,
-                requestOptions,
-                isDedicatedOfficialAccount,
-                onResponseStart,
-                statusCode: res.statusCode
-              })
-              if (retried) {
-                resolve()
+              try {
+                const retried = await this._retryStreamWithAnotherSharedAccount({
+                  accountId,
+                  accountType,
+                  responseStream,
+                  clientHeaders,
+                  usageCallback,
+                  streamTransformer,
+                  requestOptions,
+                  isDedicatedOfficialAccount,
+                  onResponseStart,
+                  statusCode: res.statusCode
+                })
+                if (retried) {
+                  resolve()
+                  return
+                }
+              } catch (failoverError) {
+                reject(failoverError)
                 return
               }
             }
@@ -5793,12 +5849,14 @@ class ClaudeRelayService {
     }
 
     const failoverAttempt = (requestOptions.accountFailoverAttempt || 0) + 1
+    const excludeAccountIds = [
+      ...new Set([...(requestOptions.excludeAccountIds || []), accountId].filter(Boolean))
+    ]
     logger.warn(
       `🔄 Retrying stream request on another account after ${statusCode} from ${accountId} (failover ${failoverAttempt}/${SHARED_ACCOUNT_FAILOVER_MAX_ATTEMPTS})`
     )
 
     try {
-      // 失败响应没有触发成功响应回调；在重选账号前释放旧账号的队列锁。
       if (onResponseStart) {
         await onResponseStart()
       }
@@ -5807,12 +5865,15 @@ class ClaudeRelayService {
         requestOptions.apiKeyData,
         responseStream,
         clientHeaders,
-        usageCallback,
+        requestOptions.originalUsageCallback ?? usageCallback,
         streamTransformer,
-        { ...requestOptions, accountFailoverAttempt: failoverAttempt }
+        { ...requestOptions, accountFailoverAttempt: failoverAttempt, excludeAccountIds }
       )
       return true
     } catch (error) {
+      if (!error?.isFailoverSelectionError) {
+        throw error
+      }
       logger.warn(
         `⚠️ No healthy account available for stream failover after ${statusCode} from ${accountId}: ${error.message}`
       )
