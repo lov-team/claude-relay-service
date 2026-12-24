@@ -756,7 +756,6 @@ class ClaudeRelayService {
     if (accountUserAgentMode === 'pinned' && typeof accountUA === 'string' && accountUA.trim()) {
       resolved = userAgentPoolService.sanitizeClaudeOAuthUserAgent(accountUA, defaultUA)
     } else if (unifiedUA) {
-      // 没有 pinned 身份的存量账号继续沿用原 unified UA 行为，并在读取时净化异常标识。
       resolved = userAgentPoolService.sanitizeClaudeOAuthUserAgent(unifiedUA, defaultUA)
     } else {
       const userAgent = headers?.['user-agent'] || headers?.['User-Agent']
@@ -2703,7 +2702,6 @@ class ClaudeRelayService {
     // 本地重算的 cc_version.{fp} 对不上上游校验时，本身就是第三方信号。
     // 客户端自己带来的指纹在真实 CC 路径上原样保留。
     if (!isRealClaudeCode) {
-      // 提取原始 system prompt 文本及最后一个非空 cache_control 断点
       let originalSystemText = ''
       let lastSystemCacheControl = null
       if (typeof processedBody.system === 'string') {
@@ -2736,8 +2734,6 @@ class ClaudeRelayService {
         }
       ]
 
-      // 将原始 system prompt 作为 user/assistant 消息对注入到 messages 开头
-      // 模型仍通过 messages 接收完整指令，保留客户端功能与缓存断点
       if (originalSystemText && originalSystemText.trim()) {
         const instructionContentBlock = {
           type: 'text',
@@ -4595,7 +4591,6 @@ class ClaudeRelayService {
             return
           }
 
-          // 先读取上游错误体，再决定是否同号重试 403 或命中 Safeguard 会话熔断
           const prefetchedChunks = []
           await new Promise((resolveBody) => {
             res.on('data', (chunk) => prefetchedChunks.push(chunk))
@@ -4612,7 +4607,6 @@ class ClaudeRelayService {
             body: prefetchedErrorData
           })
 
-          // 🔄 403 重试机制（Safeguard / refusal 阻断决不同号重试）
           if (res.statusCode === 403 && !safeguardVerdict.blocked) {
             const canRetry =
               this._shouldRetryOn403(accountType, isDedicatedOfficialAccount) &&
@@ -4829,17 +4823,10 @@ class ClaudeRelayService {
               ).catch(() => {})
 
               if (isStreamWritable(responseStream)) {
-                let errorMessage = safeguardVerdict.message || `Claude API error: ${res.statusCode}`
-                try {
-                  const parsedError = JSON.parse(errorData)
-                  if (parsedError.error?.message) {
-                    errorMessage = parsedError.error.message
-                  } else if (parsedError.message) {
-                    errorMessage = parsedError.message
-                  }
-                } catch {
-                  // ignore parse errors
-                }
+                const errorMessage = this._extractUpstreamErrorMessage(
+                  errorData,
+                  safeguardVerdict.message || `Claude API error: ${res.statusCode}`
+                )
 
                 if (!toolNameStreamTransformer && !responseStream.headersSent) {
                   const payload =
@@ -6261,6 +6248,24 @@ class ClaudeRelayService {
       logger.error('❌ Failed to decompress upstream error body:', error.message)
     }
     return buffer.toString('utf8')
+  }
+
+  _extractUpstreamErrorMessage(rawBody, fallbackMessage) {
+    if (typeof rawBody !== 'string' || !rawBody.trim()) {
+      return fallbackMessage
+    }
+    try {
+      const parsedError = JSON.parse(rawBody)
+      if (parsedError?.error?.message) {
+        return parsedError.error.message
+      }
+      if (parsedError?.message) {
+        return parsedError.message
+      }
+      return fallbackMessage
+    } catch {
+      return fallbackMessage
+    }
   }
 
   // ⏱️ 等待指定毫秒数

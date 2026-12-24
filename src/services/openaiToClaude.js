@@ -63,10 +63,9 @@ class OpenAIToClaudeConverter {
   /**
    * 将 OpenAI 请求格式转换为 Claude 格式
    * @param {Object} openaiRequest - OpenAI 格式的请求
-   * @param {Object} [options] - 可选上下文（如 clientHeaders）
    * @returns {Object} Claude 格式的请求
    */
-  convertRequest(openaiRequest, options = {}) {
+  convertRequest(openaiRequest, { clientHeaders } = {}) {
     const claudeRequest = {
       model: openaiRequest.model, // 直接使用提供的模型名，不进行映射
       messages: this._convertMessages(openaiRequest.messages),
@@ -81,7 +80,7 @@ class OpenAIToClaudeConverter {
     }
 
     if (!claudeRequest.metadata?.user_id) {
-      const sessionSeed = this._extractSessionSeed(openaiRequest, options?.clientHeaders)
+      const sessionSeed = this._extractSessionSeed(openaiRequest, clientHeaders)
       if (sessionSeed) {
         const deviceId = crypto
           .createHash('sha256')
@@ -278,7 +277,6 @@ class OpenAIToClaudeConverter {
         continue
       }
 
-      // 处理工具响应（不注入或剥离 assistant 推理前缀）
       if (msg.role === 'tool') {
         claudeMessages.push({
           role: 'user',
@@ -293,7 +291,6 @@ class OpenAIToClaudeConverter {
         continue
       }
 
-      // 转换角色名称（决不透传 msg.reasoning_content 或 msg.reasoning）
       const role = msg.role === 'user' ? 'user' : 'assistant'
       const isAssistant = role === 'assistant'
       const hasToolCalls = Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0

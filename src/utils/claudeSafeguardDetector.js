@@ -120,6 +120,15 @@ function redactSafeguardEvidence(payload, maxLength = MAX_REDACTED_EVIDENCE_LENG
   return redacted.slice(0, maxLength)
 }
 
+function tryParseJsonObject(text) {
+  try {
+    const parsed = JSON.parse(text)
+    return parsed && typeof parsed === 'object' ? parsed : null
+  } catch {
+    return null
+  }
+}
+
 function extractParsedPayloads(body) {
   if (!body) {
     return []
@@ -137,13 +146,9 @@ function extractParsedPayloads(body) {
   }
 
   if (trimmed.startsWith('{')) {
-    try {
-      const parsed = JSON.parse(trimmed)
-      if (parsed && typeof parsed === 'object') {
-        return [parsed]
-      }
-    } catch {
-      // fall through to line scan
+    const parsed = tryParseJsonObject(trimmed)
+    if (parsed) {
+      return [parsed]
     }
   }
 
@@ -157,13 +162,9 @@ function extractParsedPayloads(body) {
     if (!jsonCandidate || jsonCandidate === '[DONE]' || !jsonCandidate.startsWith('{')) {
       continue
     }
-    try {
-      const parsed = JSON.parse(jsonCandidate)
-      if (parsed && typeof parsed === 'object') {
-        objects.push(parsed)
-      }
-    } catch {
-      // ignore malformed SSE line
+    const parsed = tryParseJsonObject(jsonCandidate)
+    if (parsed) {
+      objects.push(parsed)
     }
   }
   return objects
@@ -350,14 +351,29 @@ function getHeaderCaseInsensitive(headers, targetName) {
   return ''
 }
 
-function extractMessageText(content) {
+function summarizeMessageContentForHash(content) {
   if (typeof content === 'string') {
     return content.trim()
   }
   if (Array.isArray(content)) {
     return content
-      .filter((part) => part && part.type === 'text' && typeof part.text === 'string')
-      .map((part) => part.text.trim())
+      .filter((part) => part && typeof part === 'object')
+      .map((part) => {
+        if (part.type === 'text' && typeof part.text === 'string') {
+          return `text:${part.text.trim()}`
+        }
+        if (part.type === 'tool_use') {
+          return `tool_use:${part.name || ''}:${JSON.stringify(part.input ?? null)}`
+        }
+        if (part.type === 'tool_result') {
+          const resultContent =
+            typeof part.content === 'string'
+              ? part.content.trim()
+              : JSON.stringify(part.content ?? null)
+          return `tool_result:${part.tool_use_id || ''}:${resultContent}`
+        }
+        return `${part.type || 'part'}:${typeof part.text === 'string' ? part.text.trim() : ''}`
+      })
       .filter(Boolean)
       .join('\n')
   }
@@ -380,23 +396,27 @@ function computeConversationContentHash(requestBody) {
       .join('\n')
   }
 
-  let firstUserText = ''
+  let hasUserContent = false
+  const messageEntries = []
   if (Array.isArray(requestBody.messages)) {
     for (const msg of requestBody.messages) {
-      if (msg && msg.role === 'user') {
-        firstUserText = extractMessageText(msg.content)
-        if (firstUserText) {
-          break
-        }
+      if (!msg || typeof msg !== 'object') {
+        continue
       }
+      const role = String(msg.role || 'unknown').trim()
+      const summary = summarizeMessageContentForHash(msg.content)
+      if (role === 'user' && summary) {
+        hasUserContent = true
+      }
+      messageEntries.push(`${role}:${summary}`)
     }
   }
 
-  if (!firstUserText) {
+  if (!hasUserContent) {
     return ''
   }
 
-  const seed = `${systemText}\n---\n${firstUserText}`
+  const seed = `${systemText}\n---\n${messageEntries.join('\n---\n')}`
   return crypto.createHash('sha256').update(seed).digest('hex').slice(0, 32)
 }
 
@@ -410,8 +430,7 @@ function sanitizeKeyToken(token) {
 function deriveSessionBlockKeys({
   apiKeyId = null,
   requestBody = null,
-  clientHeaders = null,
-  sessionHash = null
+  clientHeaders = null
 } = {}) {
   const owner = sanitizeKeyToken(apiKeyId || 'anon') || 'anon'
   const keys = []
@@ -434,8 +453,8 @@ function deriveSessionBlockKeys({
     addKey(`claude:session_block:${owner}:sid:${sanitizeKeyToken(metadataSid)}`)
   }
 
-  if (typeof sessionHash === 'string' && sessionHash.trim()) {
-    addKey(`claude:session_block:${owner}:sh:${sanitizeKeyToken(sessionHash)}`)
+  if (keys.length > 0) {
+    return keys
   }
 
   const contentHash = computeConversationContentHash(requestBody)

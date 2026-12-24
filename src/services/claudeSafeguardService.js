@@ -61,12 +61,7 @@ class ClaudeSafeguardService {
     }
   }
 
-  async checkRequestBlocked({
-    apiKeyData = null,
-    requestBody = null,
-    clientHeaders = null,
-    sessionHash = null
-  } = {}) {
+  async checkRequestBlocked({ apiKeyData = null, requestBody = null, clientHeaders = null } = {}) {
     if (!this.isEnabled()) {
       return { blocked: false }
     }
@@ -74,8 +69,7 @@ class ClaudeSafeguardService {
     const keys = deriveSessionBlockKeys({
       apiKeyId: apiKeyData?.id || null,
       requestBody,
-      clientHeaders,
-      sessionHash
+      clientHeaders
     })
     if (keys.length === 0) {
       return { blocked: false }
@@ -118,7 +112,6 @@ class ClaudeSafeguardService {
     apiKeyData = null,
     requestBody = null,
     clientHeaders = null,
-    sessionHash = null,
     verdict = null,
     accountId = null
   } = {}) {
@@ -129,8 +122,7 @@ class ClaudeSafeguardService {
     const keys = deriveSessionBlockKeys({
       apiKeyId: apiKeyData?.id || null,
       requestBody,
-      clientHeaders,
-      sessionHash
+      clientHeaders
     })
     if (keys.length === 0) {
       return { recorded: false }

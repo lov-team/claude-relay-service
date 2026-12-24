@@ -1865,7 +1865,6 @@ class ClaudeAccountService {
       // 使用独立的限流自动停止标记，避免与其他自动停止冲突
       updatedAccountData.rateLimitAutoStopped = 'true'
 
-      // 将Unix时间戳（秒）转换为毫秒并创建Date对象；若已有更长的未过期冷却则单调保留
       const resetTime = new Date(rateLimitResetTimestamp * 1000)
       const computedEndAt = await this._getNurtureRateLimitEndAt(
         accountData,
@@ -1883,7 +1882,6 @@ class ClaudeAccountService {
         ? new Date(existingEndMs).toISOString()
         : computedEndAt
 
-      // 计算当前会话窗口的开始时间（重置时间减去5小时）；与保留的更长冷却同步
       const existingWindowEndMs = Date.parse(accountData.sessionWindowEnd || '')
       const effectiveWindowEnd =
         preserveExistingEnd &&

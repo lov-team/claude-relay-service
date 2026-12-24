@@ -198,8 +198,6 @@ class UserAgentPoolService {
 
   async recordUserAgent(userAgent, clientHeaders = null) {
     const rawNormalized = this.normalizeUserAgent(userAgent)
-    // UA 池只接受真实且版本合理的 Claude Code 格式，拒绝浏览器、curl、
-    // 第三方 -3p 标记或 999.0.0 等异常版本进入新账号池。
     if (!this.isAcceptableClaudeCodeUserAgent(rawNormalized)) {
       return null
     }

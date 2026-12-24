@@ -19,6 +19,25 @@ function normalizeModelSegment(model) {
   return sanitizeKeySegment(normalized || model, 'default')
 }
 
+function parsePauseRecordState(raw, nowMs) {
+  if (!raw) {
+    return { active: false, expiresAtMs: null }
+  }
+  try {
+    const parsed = JSON.parse(raw)
+    const candidateMs = Date.parse(parsed?.expiresAt || '')
+    if (Number.isFinite(candidateMs)) {
+      return {
+        active: candidateMs > nowMs,
+        expiresAtMs: candidateMs > nowMs ? candidateMs : null
+      }
+    }
+    return { active: true, expiresAtMs: null }
+  } catch {
+    return { active: true, expiresAtMs: null }
+  }
+}
+
 class ClaudeAntiDistillationService {
   isStreamOnlyAccount(account) {
     return account?.streamOnly === true || account?.streamOnly === 'true'
@@ -111,7 +130,11 @@ class ClaudeAntiDistillationService {
     return `claude:anti_distill:pause:${owner}:${acct}:${normalizedModel}`
   }
 
-  async checkAccountEligibility({
+  async checkAccountEligibility(options = {}) {
+    return this.checkNonStreamEligibility(options)
+  }
+
+  async checkNonStreamEligibility({
     account,
     apiKeyId = null,
     model = null,
@@ -119,7 +142,6 @@ class ClaudeAntiDistillationService {
     isCountTokens = false,
     nurtureConfig = null
   } = {}) {
-    // Backward-compatibility invariant: only enforce when explicitly non-stream and not count_tokens.
     if (isStream !== false || isCountTokens === true) {
       return { eligible: true }
     }
@@ -154,22 +176,11 @@ class ClaudeAntiDistillationService {
     try {
       if (typeof client.get === 'function') {
         const raw = await client.get(pauseKey)
-        if (!raw) {
+        const parsedState = parsePauseRecordState(raw, nowMs)
+        if (!parsedState.active) {
           return { eligible: true }
         }
-        let expiresAtMs = null
-        try {
-          const parsed = JSON.parse(raw)
-          const candidateMs = Date.parse(parsed?.expiresAt || '')
-          if (Number.isFinite(candidateMs)) {
-            if (candidateMs <= nowMs) {
-              return { eligible: true }
-            }
-            expiresAtMs = candidateMs
-          }
-        } catch {
-          // non-JSON value treated as active pause
-        }
+        let { expiresAtMs } = parsedState
 
         if (expiresAtMs === null && typeof client.ttl === 'function') {
           const ttl = await client.ttl(pauseKey)
@@ -219,19 +230,7 @@ class ClaudeAntiDistillationService {
     }
     if (typeof client.get === 'function') {
       const raw = await client.get(pauseKey)
-      if (!raw) {
-        return false
-      }
-      try {
-        const parsed = JSON.parse(raw)
-        const expiresAtMs = Date.parse(parsed?.expiresAt || '')
-        if (Number.isFinite(expiresAtMs)) {
-          return expiresAtMs > nowMs
-        }
-      } catch {
-        // non-JSON active marker
-      }
-      return true
+      return parsePauseRecordState(raw, nowMs).active
     }
     return false
   }

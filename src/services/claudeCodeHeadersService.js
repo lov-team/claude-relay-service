@@ -120,7 +120,6 @@ class ClaudeCodeHeadersService {
     try {
       const extractedHeaders = this.extractClaudeCodeHeaders(clientHeaders)
 
-      // 检查是否有合法的 Claude Code user-agent（拒绝第三方 -3p 标记及异常版本）
       const userAgent = extractedHeaders['user-agent']
       if (!userAgent || !userAgentPoolService.isAcceptableClaudeCodeUserAgent(userAgent)) {
         return
@@ -144,7 +143,6 @@ class ClaudeCodeHeadersService {
         if (userAgentPoolService.isAcceptableClaudeCodeUserAgent(currentUserAgent)) {
           const currentVersion = this.extractVersionFromUserAgent(currentUserAgent)
 
-          // 只有新版本更高时才更新（若旧缓存已被污染则允许直接覆盖修复）
           if (this.compareVersions(version, currentVersion) <= 0) {
             return
           }

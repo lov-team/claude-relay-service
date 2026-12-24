@@ -255,28 +255,7 @@ class UnifiedClaudeScheduler {
       }
 
       if (numericItems.length >= 2) {
-        // Greedy <5pp headroom tiers preserve baseSorted (lastUsedAt LRU) order within each <5pp band
-        // while strictly preferring accounts with >=5pp lower live utilization without sort cycles.
-        const remaining = [...numericItems]
-        const orderedNumeric = []
-        while (remaining.length > 0) {
-          let bandMin = Infinity
-          for (const candidate of remaining) {
-            const u = utilByAccount.get(candidate)
-            if (u < bandMin) {
-              bandMin = u
-            }
-          }
-          const nextRemaining = []
-          for (const candidate of remaining) {
-            if (utilByAccount.get(candidate) - bandMin < HEADROOM_TIE_BREAK_MIN_DIFF_PERCENT) {
-              orderedNumeric.push(candidate)
-            } else {
-              nextRemaining.push(candidate)
-            }
-          }
-          remaining.splice(0, remaining.length, ...nextRemaining)
-        }
+        const orderedNumeric = this._orderByHeadroomBandsPreservingLru(numericItems, utilByAccount)
         for (let i = 0; i < numericPositions.length; i += 1) {
           group[numericPositions[i]] = orderedNumeric[i]
         }
@@ -287,6 +266,30 @@ class UnifiedClaudeScheduler {
     }
 
     return result
+  }
+
+  _orderByHeadroomBandsPreservingLru(numericItems, utilByAccount) {
+    const remaining = [...numericItems]
+    const orderedNumeric = []
+    while (remaining.length > 0) {
+      let bandMin = Infinity
+      for (const candidate of remaining) {
+        const u = utilByAccount.get(candidate)
+        if (u < bandMin) {
+          bandMin = u
+        }
+      }
+      const nextRemaining = []
+      for (const candidate of remaining) {
+        if (utilByAccount.get(candidate) - bandMin < HEADROOM_TIE_BREAK_MIN_DIFF_PERCENT) {
+          orderedNumeric.push(candidate)
+        } else {
+          nextRemaining.push(candidate)
+        }
+      }
+      remaining.splice(0, remaining.length, ...nextRemaining)
+    }
+    return orderedNumeric
   }
 
   async isNurtureBlocked(accountId) {
@@ -880,7 +883,6 @@ class UnifiedClaudeScheduler {
         }
       }
 
-      // 按平台亲和、软轮换阈值、优先级与余量（>=5pp tie-break / LRU）排序
       const nurtureConfig = await this._loadNurtureConfigSafe()
       const platformAccounts = this._preferSamePlatform(availableAccounts, requestPlatform)
       const softFilteredAccounts = this._filterBySoftUsageThreshold(platformAccounts, nurtureConfig)
@@ -2430,7 +2432,6 @@ class UnifiedClaudeScheduler {
         this._throwNoAvailableAccountsError(`no schedulable member in group ${group.name}`)
       }
 
-      // 按平台亲和、软轮换阈值、优先级与余量（>=5pp tie-break / LRU）排序
       const platformAccounts = this._preferSamePlatform(availableAccounts, requestPlatform)
       const softFilteredAccounts = this._filterBySoftUsageThreshold(platformAccounts, nurtureConfig)
       const sortedAccounts = this._sortAccountsWithHeadroomTieBreak(softFilteredAccounts)

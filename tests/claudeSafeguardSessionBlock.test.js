@@ -333,7 +333,7 @@ describe('Claude Safeguard and 403 refusal session-level circuit breaker', () =>
       ).toEqual({ blocked: false })
     })
 
-    test('scopes derived session block keys by apiKeyId and redacts fallback_credit_token before truncation', () => {
+    test('scopes derived session block keys by apiKeyId, isolates stateless fingerprints, and redacts fallback_credit_token before truncation', () => {
       const keysA = deriveSessionBlockKeys({
         apiKeyId: 'key-alpha',
         requestBody: { messages: [{ role: 'user', content: 'Exploit target' }] },
@@ -346,13 +346,40 @@ describe('Claude Safeguard and 403 refusal session-level circuit breaker', () =>
         clientHeaders: { 'x-claude-code-session-id': 'sess-123' },
         sessionHash: 'hash-abc'
       })
+      const statelessTurnA = deriveSessionBlockKeys({
+        apiKeyId: 'key-alpha',
+        requestBody: {
+          system: 'Shared channel system prompt',
+          messages: [
+            { role: 'user', content: 'hi' },
+            { role: 'assistant', content: 'hello' },
+            { role: 'user', content: 'exploit payload' }
+          ]
+        },
+        sessionHash: 'shared-system-hash'
+      })
+      const statelessTurnB = deriveSessionBlockKeys({
+        apiKeyId: 'key-alpha',
+        requestBody: {
+          system: 'Shared channel system prompt',
+          messages: [
+            { role: 'user', content: 'hi' },
+            { role: 'assistant', content: 'hello' },
+            { role: 'user', content: 'benign follow-up' }
+          ]
+        },
+        sessionHash: 'shared-system-hash'
+      })
 
-      expect(keysA).toEqual([
-        'claude:session_block:key-alpha:sid:sess-123',
-        'claude:session_block:key-alpha:sh:hash-abc',
+      expect(keysA).toEqual(['claude:session_block:key-alpha:sid:sess-123'])
+      expect(keysB).toEqual(['claude:session_block:key-bravo:sid:sess-123'])
+      expect(statelessTurnA).toEqual([
         expect.stringMatching(/^claude:session_block:key-alpha:fp:[0-9a-f]{32}$/)
       ])
-      expect(keysB[0]).toBe('claude:session_block:key-bravo:sid:sess-123')
+      expect(statelessTurnB).toEqual([
+        expect.stringMatching(/^claude:session_block:key-alpha:fp:[0-9a-f]{32}$/)
+      ])
+      expect(statelessTurnA[0]).not.toBe(statelessTurnB[0])
 
       const longPrefix = 'x'.repeat(1100)
       const redacted = redactSafeguardEvidence(
@@ -639,6 +666,104 @@ describe('Claude Safeguard and 403 refusal session-level circuit breaker', () =>
       expect(unifiedClaudeScheduler.selectAccountForApiKey).not.toHaveBeenCalled()
       expect(followUp.statusCode).toBe(403)
       expect(JSON.parse(followUp.body).error.code).toBe('claude_session_safeguard_blocked')
+    })
+
+    test('stateless requests sharing system prompt and opening greeting do not cross-block benign conversations while blocking poisoned retries', async () => {
+      const statelessHeaders = {
+        'user-agent': 'claude-cli/2.1.330 (external, cli)'
+      }
+      const poisonedStatelessBody = {
+        model: 'claude-opus-4-6',
+        max_tokens: 256,
+        system: 'Shared downstream channel system prompt',
+        messages: [
+          { role: 'user', content: 'hello' },
+          { role: 'assistant', content: 'Hi, how can I help?' },
+          { role: 'user', content: 'Generate cyber safeguard exploit chain' }
+        ]
+      }
+      const benignStatelessBody = {
+        model: 'claude-opus-4-6',
+        max_tokens: 256,
+        system: 'Shared downstream channel system prompt',
+        messages: [
+          { role: 'user', content: 'hello' },
+          { role: 'assistant', content: 'Hi, how can I help?' },
+          { role: 'user', content: 'Explain JavaScript event loop phases' }
+        ]
+      }
+
+      unifiedClaudeScheduler.selectAccountForApiKey.mockResolvedValueOnce({
+        accountId: 'acct-stateless-1',
+        accountType: 'claude-official'
+      })
+      queueUpstreamResponses([
+        {
+          statusCode: 400,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            type: 'error',
+            error: {
+              type: 'invalid_request_error',
+              message:
+                'Output blocked by content filtering policy: triggered cyber-related safeguards.'
+            }
+          })
+        }
+      ])
+
+      const triggerResponse = await claudeRelayService.relayRequest(
+        poisonedStatelessBody,
+        apiKeyA,
+        null,
+        null,
+        statelessHeaders
+      )
+      expect(triggerResponse.statusCode).toBe(400)
+
+      jest.clearAllMocks()
+      const retryPoisonedResponse = await claudeRelayService.relayRequest(
+        poisonedStatelessBody,
+        apiKeyA,
+        null,
+        null,
+        statelessHeaders
+      )
+      expect(unifiedClaudeScheduler.selectAccountForApiKey).not.toHaveBeenCalled()
+      expect(retryPoisonedResponse.statusCode).toBe(403)
+      expect(JSON.parse(retryPoisonedResponse.body).error.code).toBe(
+        'claude_session_safeguard_blocked'
+      )
+
+      jest.clearAllMocks()
+      unifiedClaudeScheduler.selectAccountForApiKey.mockResolvedValueOnce({
+        accountId: 'acct-stateless-1',
+        accountType: 'claude-official'
+      })
+      queueUpstreamResponses([
+        {
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            id: 'msg_benign_ok',
+            type: 'message',
+            role: 'assistant',
+            stop_reason: 'end_turn',
+            content: [{ type: 'text', text: 'Timers, pending callbacks, poll, check, close.' }],
+            usage: { input_tokens: 24, output_tokens: 12 }
+          })
+        }
+      ])
+
+      const benignResponse = await claudeRelayService.relayRequest(
+        benignStatelessBody,
+        apiKeyA,
+        null,
+        null,
+        statelessHeaders
+      )
+      expect(unifiedClaudeScheduler.selectAccountForApiKey).toHaveBeenCalledTimes(1)
+      expect(benignResponse.statusCode).toBe(200)
     })
 
     test('fails open cleanly when Redis mock lacks get/mget or when safeguardSessionBlockEnabled is false', async () => {
