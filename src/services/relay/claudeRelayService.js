@@ -37,6 +37,11 @@ const {
 } = require('../../utils/claudeOAuthErrorClassifier')
 const { evaluateClaudeTrafficGuardrail } = require('../../utils/claudeTrafficGuardrail')
 const {
+  classifyClaudeSafeguardOutcome,
+  redactSafeguardEvidence
+} = require('../../utils/claudeSafeguardDetector')
+const claudeSafeguardService = require('../claudeSafeguardService')
+const {
   rejectsTemperature,
   adaptClaude55Thinking,
   sanitizeOpenCodeSystemPrompt,
@@ -1498,6 +1503,23 @@ class ClaudeRelayService {
       // 生成会话哈希用于sticky会话
       const sessionHash = sessionHelper.generateSessionHash(requestBody)
 
+      const safeguardGate = await claudeSafeguardService.checkRequestBlocked({
+        apiKeyData,
+        requestBody,
+        clientHeaders,
+        sessionHash
+      })
+      if (safeguardGate.blocked) {
+        logger.warn(
+          `🛡️ Blocked request by session safeguard circuit breaker (${safeguardGate.matchedKey}) for API key ${apiKeyData?.name || apiKeyData?.id || 'anon'}`
+        )
+        return {
+          statusCode: safeguardGate.statusCode,
+          headers: safeguardGate.headers,
+          body: safeguardGate.body
+        }
+      }
+
       // 选择可用的Claude账户（支持专属绑定和sticky会话）
       let accountSelection
       try {
@@ -1765,7 +1787,15 @@ class ClaudeRelayService {
             }
           )
 
-          shouldRetry = response.statusCode === 403 && retryCount < maxRetries
+          const retrySafeguardVerdict =
+            response.statusCode === 403
+              ? classifyClaudeSafeguardOutcome({
+                  statusCode: response.statusCode,
+                  body: response.body
+                })
+              : { blocked: false }
+          shouldRetry =
+            response.statusCode === 403 && !retrySafeguardVerdict.blocked && retryCount < maxRetries
           if (shouldRetry) {
             retryCount++
             logger.warn(
@@ -1871,9 +1901,46 @@ class ClaudeRelayService {
       // 必须在分支外声明：成功响应也会继续执行故障切换判定。
       let shouldFailoverForRateLimit = false
       let suppressFailoverForAuxiliaryRequest = false
+      const safeguardVerdict = classifyClaudeSafeguardOutcome({
+        statusCode: response.statusCode,
+        body: response.body
+      })
 
       // 检查响应是否为限流错误或认证错误
       if (response.statusCode !== 200 && response.statusCode !== 201) {
+        if (safeguardVerdict.blocked) {
+          logger.warn(
+            `🛡️ Upstream ${response.statusCode} matched Claude Safeguard (${safeguardVerdict.kind}/${safeguardVerdict.category}) on account ${accountId}; blocking session without account cooldown or failover`
+          )
+          await claudeSafeguardService.recordSafeguardBlock({
+            apiKeyData,
+            requestBody,
+            clientHeaders,
+            sessionHash,
+            verdict: safeguardVerdict,
+            accountId
+          })
+          const requestId =
+            this._getHeaderValueCaseInsensitive(response.headers, 'request-id') || null
+          await Promise.resolve(
+            upstreamErrorHelper.recordErrorHistory(
+              accountId,
+              accountType,
+              response.statusCode,
+              safeguardVerdict.kind,
+              {
+                safeguardKind: safeguardVerdict.kind,
+                safeguardCategory: safeguardVerdict.category,
+                model: requestBody?.model || null,
+                apiKeyName: apiKeyData?.name || apiKeyData?.id || null,
+                requestId,
+                errorBody: redactSafeguardEvidence(response.body)
+              }
+            )
+          ).catch(() => {})
+          return response
+        }
+
         let isRateLimited = false
         let isModelFamilyRateLimited = false
         let rateLimitResetTimestamp = null
@@ -2204,6 +2271,20 @@ class ClaudeRelayService {
           this.isRealClaudeCodeRequest(requestBody)
         ) {
           await claudeCodeHeadersService.storeAccountHeaders(accountId, clientHeaders)
+        }
+
+        if (safeguardVerdict.blocked) {
+          logger.warn(
+            `🛡️ Upstream 200 matched Claude Safeguard/refusal (${safeguardVerdict.kind}) on account ${accountId}; recording session block`
+          )
+          await claudeSafeguardService.recordSafeguardBlock({
+            apiKeyData,
+            requestBody,
+            clientHeaders,
+            sessionHash,
+            verdict: safeguardVerdict,
+            accountId
+          })
         }
       }
 
@@ -3702,6 +3783,18 @@ class ClaudeRelayService {
     })
   }
 
+  async relayStreamRequest(requestBody, apiKeyData, responseStream, clientHeaders, options = {}) {
+    return this.relayStreamRequestWithUsageCapture(
+      requestBody,
+      apiKeyData,
+      responseStream,
+      clientHeaders,
+      null,
+      null,
+      options
+    )
+  }
+
   // 🌊 处理流式响应（带usage数据捕获）
   async relayStreamRequestWithUsageCapture(
     requestBody,
@@ -3715,6 +3808,7 @@ class ClaudeRelayService {
     let queueLockAcquired = false
     let queueRequestId = null
     let selectedAccountId = null
+    let bodyStoreId = null
 
     try {
       const guardrailResponse = await this._buildTrafficGuardrailResponse(requestBody, apiKeyData)
@@ -3743,6 +3837,29 @@ class ClaudeRelayService {
 
       // 生成会话哈希用于sticky会话
       const sessionHash = sessionHelper.generateSessionHash(requestBody)
+
+      const safeguardGate = await claudeSafeguardService.checkRequestBlocked({
+        apiKeyData,
+        requestBody,
+        clientHeaders,
+        sessionHash
+      })
+      if (safeguardGate.blocked) {
+        logger.warn(
+          `🛡️ [Stream] Blocked request by session safeguard circuit breaker (${safeguardGate.matchedKey}) for API key ${apiKeyData?.name || apiKeyData?.id || 'anon'}`
+        )
+        if (!responseStream.headersSent) {
+          responseStream.status(safeguardGate.statusCode)
+          Object.entries(safeguardGate.headers).forEach(([key, value]) => {
+            responseStream.setHeader(key, value)
+          })
+          responseStream.end(safeguardGate.body)
+        } else {
+          responseStream.write(`event: error\ndata: ${safeguardGate.body}\n\n`)
+          responseStream.end()
+        }
+        return
+      }
 
       // 选择可用的Claude账户（支持专属绑定和sticky会话）
       let accountSelection
@@ -4030,7 +4147,7 @@ class ClaudeRelayService {
       )
       // 🧹 内存优化：存储到 bodyStore，不放入 requestOptions 避免闭包捕获
       const originalBodyString = JSON.stringify(processedBody)
-      const bodyStoreId = ++this._bodyStoreIdCounter
+      bodyStoreId = ++this._bodyStoreIdCounter
       this.bodyStore.set(bodyStoreId, originalBodyString)
 
       // 获取代理配置
@@ -4090,6 +4207,9 @@ class ClaudeRelayService {
       }
       throw error
     } finally {
+      if (bodyStoreId !== null) {
+        this.bodyStore.delete(bodyStoreId)
+      }
       // 📬 释放用户消息队列锁（兜底，正常情况下已在收到响应头后提前释放）
       if (queueLockAcquired && queueRequestId && selectedAccountId) {
         try {
@@ -4452,9 +4572,25 @@ class ClaudeRelayService {
             return
           }
 
-          // 🔄 403 重试机制（必须在设置 res.on('data')/res.on('end') 之前处理）
-          // 否则重试时旧响应的 on('end') 会与新请求产生竞态条件
-          if (res.statusCode === 403) {
+          // 先读取上游错误体，再决定是否同号重试 403 或命中 Safeguard 会话熔断
+          const prefetchedChunks = []
+          await new Promise((resolveBody) => {
+            res.on('data', (chunk) => prefetchedChunks.push(chunk))
+            res.on('end', resolveBody)
+            res.on('error', resolveBody)
+          })
+          const prefetchedRawBuffer = Buffer.concat(prefetchedChunks)
+          const prefetchedErrorData = this._decodeUpstreamBody(
+            prefetchedRawBuffer,
+            res.headers['content-encoding']
+          )
+          const safeguardVerdict = classifyClaudeSafeguardOutcome({
+            statusCode: res.statusCode,
+            body: prefetchedErrorData
+          })
+
+          // 🔄 403 重试机制（Safeguard / refusal 阻断决不同号重试）
+          if (res.statusCode === 403 && !safeguardVerdict.blocked) {
             const canRetry =
               this._shouldRetryOn403(accountType, isDedicatedOfficialAccount) &&
               retryCount < maxRetries &&
@@ -4464,8 +4600,6 @@ class ClaudeRelayService {
               logger.warn(
                 `🔄 [Stream] 403 error for account ${accountId}, retry ${retryCount + 1}/${maxRetries} after 2s`
               )
-              // 消费当前响应并销毁请求
-              res.resume()
               req.destroy()
 
               // 等待 2 秒后递归重试
@@ -4626,16 +4760,10 @@ class ClaudeRelayService {
           logger.error(
             `❌ Claude API returned error status: ${res.statusCode} | Account: ${account?.name || accountId}`
           )
-          const errorChunks = []
-          let errorData = ''
+          const rawBuffer = prefetchedRawBuffer
+          const errorData = prefetchedErrorData
 
-          res.on('data', (chunk) => {
-            errorChunks.push(chunk)
-          })
-
-          res.on('end', async () => {
-            const rawBuffer = Buffer.concat(errorChunks)
-            errorData = this._decodeUpstreamBody(rawBuffer, res.headers['content-encoding'])
+          await (async () => {
             logger.error(`❌ Claude API error response (Account: ${account?.name || accountId}):`, {
               statusCode: res.statusCode,
               encoding: res.headers['content-encoding'] || 'identity',
@@ -4644,6 +4772,86 @@ class ClaudeRelayService {
               bytes: rawBuffer.length,
               body: errorData || '(empty)'
             })
+
+            if (safeguardVerdict.blocked) {
+              logger.warn(
+                `🛡️ [Stream] Upstream ${res.statusCode} matched Claude Safeguard (${safeguardVerdict.kind}/${safeguardVerdict.category}) on account ${accountId}; blocking session without account cooldown or failover`
+              )
+              await claudeSafeguardService.recordSafeguardBlock({
+                apiKeyData: requestOptions.apiKeyData,
+                requestBody: requestOptions.originalRequestBody || body,
+                clientHeaders,
+                sessionHash,
+                verdict: safeguardVerdict,
+                accountId
+              })
+              const requestId =
+                this._getHeaderValueCaseInsensitive(res.headers, 'request-id') || null
+              await Promise.resolve(
+                upstreamErrorHelper.recordErrorHistory(
+                  accountId,
+                  accountType,
+                  res.statusCode,
+                  safeguardVerdict.kind,
+                  {
+                    safeguardKind: safeguardVerdict.kind,
+                    safeguardCategory: safeguardVerdict.category,
+                    model: requestOptions.originalRequestBody?.model || body?.model || null,
+                    apiKeyName:
+                      requestOptions.apiKeyData?.name || requestOptions.apiKeyData?.id || null,
+                    requestId,
+                    errorBody: redactSafeguardEvidence(errorData)
+                  }
+                )
+              ).catch(() => {})
+
+              if (isStreamWritable(responseStream)) {
+                let errorMessage = safeguardVerdict.message || `Claude API error: ${res.statusCode}`
+                try {
+                  const parsedError = JSON.parse(errorData)
+                  if (parsedError.error?.message) {
+                    errorMessage = parsedError.error.message
+                  } else if (parsedError.message) {
+                    errorMessage = parsedError.message
+                  }
+                } catch {
+                  // ignore parse errors
+                }
+
+                if (!toolNameStreamTransformer && !responseStream.headersSent) {
+                  const payload =
+                    errorData ||
+                    JSON.stringify({
+                      type: 'error',
+                      error: {
+                        type: 'policy_error',
+                        message: errorMessage
+                      }
+                    })
+                  responseStream.status(res.statusCode)
+                  responseStream.setHeader('Content-Type', 'application/json')
+                  responseStream.end(payload)
+                } else if (toolNameStreamTransformer) {
+                  responseStream.write(
+                    `data: ${JSON.stringify({ type: 'error', error: errorMessage })}\n\n`
+                  )
+                  responseStream.end()
+                } else {
+                  responseStream.write('event: error\n')
+                  responseStream.write(
+                    `data: ${JSON.stringify({
+                      error: 'Claude API error',
+                      status: res.statusCode,
+                      details: errorData,
+                      timestamp: new Date().toISOString()
+                    })}\n\n`
+                  )
+                  responseStream.end()
+                }
+              }
+              resolve()
+              return
+            }
 
             if (res.statusCode === 401) {
               const oauthError = await this._classifyClaudeOAuthError(res.statusCode, errorData)
@@ -4850,7 +5058,7 @@ class ClaudeRelayService {
               responseStream.end()
             }
             reject(new Error(`Claude API error: ${res.statusCode}`))
-          })
+          })()
           return
         }
 
@@ -4868,12 +5076,15 @@ class ClaudeRelayService {
         const allUsageData = [] // 收集所有的usage事件
         let currentUsageData = {} // 当前正在收集的usage数据
         let rateLimitDetected = false // 限流检测标志
+        let streamSafeguardVerdict = null
 
         // 监听数据块，解析SSE并寻找usage信息
         // 🧹 内存优化：在闭包创建前提取需要的值，避免闭包捕获 body 和 requestOptions
         // body 和 requestOptions 只在闭包外使用，闭包内只引用基本类型
         const requestedModel = body?.model || 'unknown'
         const { isRealClaudeCodeRequest } = requestOptions
+        const safeguardApiKeyData = requestOptions.apiKeyData || null
+        const safeguardRequestBody = requestOptions.originalRequestBody || body || null
 
         // 🔧 处理上游 gzip/deflate 压缩：Anthropic (经 Cloudflare) 可能返回压缩响应
         const upstreamEncoding = res.headers['content-encoding']
@@ -5006,6 +5217,16 @@ class ClaudeRelayService {
                     rateLimitDetected = true
                     logger.warn(`🚫 Rate limit detected in stream for account ${accountId}`)
                   }
+
+                  if (!streamSafeguardVerdict) {
+                    const eventVerdict = classifyClaudeSafeguardOutcome({
+                      statusCode: 200,
+                      body: data
+                    })
+                    if (eventVerdict.blocked) {
+                      streamSafeguardVerdict = eventVerdict
+                    }
+                  }
                 } catch (parseError) {
                   // 忽略JSON解析错误，继续处理
                   logger.debug('🔍 SSE line not JSON or no usage data:', line.slice(0, 100))
@@ -5031,15 +5252,26 @@ class ClaudeRelayService {
         dataSource.on('end', async () => {
           try {
             // 处理缓冲区中剩余的数据
-            if (buffer.trim() && isStreamWritable(responseStream)) {
-              const normalizedBuffer = normalizeClaudeSseLine(buffer)
-              if (toolNameStreamTransformer) {
-                const transformed = toolNameStreamTransformer(normalizedBuffer)
-                if (transformed) {
-                  responseStream.write(transformed)
+            if (buffer.trim()) {
+              if (!streamSafeguardVerdict) {
+                const tailVerdict = classifyClaudeSafeguardOutcome({
+                  statusCode: 200,
+                  body: buffer
+                })
+                if (tailVerdict.blocked) {
+                  streamSafeguardVerdict = tailVerdict
                 }
-              } else {
-                responseStream.write(normalizedBuffer)
+              }
+              if (isStreamWritable(responseStream)) {
+                const normalizedBuffer = normalizeClaudeSseLine(buffer)
+                if (toolNameStreamTransformer) {
+                  const transformed = toolNameStreamTransformer(normalizedBuffer)
+                  if (transformed) {
+                    responseStream.write(transformed)
+                  }
+                } else {
+                  responseStream.write(normalizedBuffer)
+                }
               }
             }
 
@@ -5264,6 +5496,20 @@ class ClaudeRelayService {
             if (clientHeaders && Object.keys(clientHeaders).length > 0 && isRealClaudeCodeRequest) {
               await claudeCodeHeadersService.storeAccountHeaders(accountId, clientHeaders)
             }
+          }
+
+          if (streamSafeguardVerdict) {
+            logger.warn(
+              `🛡️ [Stream] SSE stream matched Claude Safeguard/refusal (${streamSafeguardVerdict.kind}) on account ${accountId}; recording session block`
+            )
+            await claudeSafeguardService.recordSafeguardBlock({
+              apiKeyData: safeguardApiKeyData,
+              requestBody: safeguardRequestBody,
+              clientHeaders,
+              sessionHash,
+              verdict: streamSafeguardVerdict,
+              accountId
+            })
           }
 
           // 🧹 清理 bodyStore
