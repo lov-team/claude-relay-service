@@ -184,4 +184,108 @@ describe('UserAgentPoolService', () => {
       }
     })
   })
+
+  test('detects third-party claude-*-3p markers while preserving first-party claude-vscode', () => {
+    expect(userAgentPoolService.hasClaudeThirdPartyMarker('claude-desktop-3p')).toBe(true)
+    expect(userAgentPoolService.hasClaudeThirdPartyMarker('CLAUDE-VSCODE-3P')).toBe(true)
+    expect(userAgentPoolService.hasClaudeThirdPartyMarker('claude-desktop-3p/2.1.330')).toBe(true)
+    expect(
+      userAgentPoolService.hasClaudeThirdPartyMarker(
+        'claude-cli/2.1.330 (external, claude-code-jetbrains-3p)'
+      )
+    ).toBe(true)
+    expect(userAgentPoolService.hasClaudeThirdPartyMarker('claude-vscode')).toBe(false)
+    expect(
+      userAgentPoolService.hasClaudeThirdPartyMarker('claude-cli/2.1.330 (external, claude-vscode)')
+    ).toBe(false)
+  })
+
+  test('validates plausible 3-part Claude CLI semver versions', () => {
+    expect(userAgentPoolService.isPlausibleClaudeCliVersion('1.0.102')).toBe(true)
+    expect(userAgentPoolService.isPlausibleClaudeCliVersion('2.1.330')).toBe(true)
+    expect(userAgentPoolService.isPlausibleClaudeCliVersion('9.99.0')).toBe(true)
+    expect(userAgentPoolService.isPlausibleClaudeCliVersion('0.0.0')).toBe(false)
+    expect(userAgentPoolService.isPlausibleClaudeCliVersion('999.0.0')).toBe(false)
+    expect(userAgentPoolService.isPlausibleClaudeCliVersion('2.1.330-local')).toBe(false)
+    expect(userAgentPoolService.isPlausibleClaudeCliVersion('2.1.220-dev')).toBe(false)
+    expect(userAgentPoolService.isPlausibleClaudeCliVersion('')).toBe(false)
+  })
+
+  test('sanitizes 3p markers and implausible claude-cli versions for OAuth requests', () => {
+    expect(userAgentPoolService.sanitizeClaudeOAuthUserAgent('')).toBe('')
+    expect(userAgentPoolService.sanitizeClaudeOAuthUserAgent(null)).toBe('')
+    expect(
+      userAgentPoolService.sanitizeClaudeOAuthUserAgent(
+        'claude-cli/2.1.350 (external, claude-desktop-3p)'
+      )
+    ).toBe('claude-cli/2.1.350 (external, cli)')
+    expect(userAgentPoolService.sanitizeClaudeOAuthUserAgent('claude-desktop-3p/2.1.350')).toBe(
+      'claude-cli/2.1.321 (external, cli)'
+    )
+    expect(
+      userAgentPoolService.sanitizeClaudeOAuthUserAgent('claude-cli/999.0.0 (external, cli)')
+    ).toBe('claude-cli/2.1.321 (external, cli)')
+    expect(
+      userAgentPoolService.sanitizeClaudeOAuthUserAgent('claude-cli/2.1.330-local (external, cli)')
+    ).toBe('claude-cli/2.1.321 (external, cli)')
+    expect(
+      userAgentPoolService.sanitizeClaudeOAuthUserAgent(
+        'claude-cli/2.1.350 (external, claude-vscode)'
+      )
+    ).toBe('claude-cli/2.1.350 (external, claude-vscode)')
+  })
+
+  test('rejects 3p markers and implausible CLI versions before recording to Redis', async () => {
+    await expect(
+      userAgentPoolService.recordUserAgent('claude-cli/2.1.350 (external, claude-desktop-3p)')
+    ).resolves.toBeNull()
+    await expect(
+      userAgentPoolService.recordUserAgent('claude-desktop-3p/2.1.350')
+    ).resolves.toBeNull()
+    await expect(
+      userAgentPoolService.recordUserAgent('claude-cli/999.0.0 (external, cli)')
+    ).resolves.toBeNull()
+    await expect(
+      userAgentPoolService.recordUserAgent('claude-cli/0.0.0 (external, cli)')
+    ).resolves.toBeNull()
+    await expect(
+      userAgentPoolService.recordUserAgent('claude-cli/2.1.330-local (external, cli)')
+    ).resolves.toBeNull()
+    expect(mockClient.pipeline).not.toHaveBeenCalled()
+  })
+
+  test('self-heals previously poisoned pool entries when reading latest or recent UAs', async () => {
+    mockClient.zrevrange.mockResolvedValueOnce([
+      'claude-cli/2.1.350 (external, claude-desktop-3p)',
+      '1775577600000'
+    ])
+    await expect(userAgentPoolService.getLatestUserAgent()).resolves.toMatchObject({
+      userAgent: 'claude-cli/2.1.350 (external, cli)',
+      lastSeenAt: 1775577600000
+    })
+
+    mockClient.zrevrange.mockResolvedValueOnce([
+      'claude-cli/999.0.0 (external, cli)',
+      '1775577600000',
+      'claude-cli/2.1.340 (external, CLAUDE-VSCODE-3P)',
+      '1775577500000'
+    ])
+    mockClient.hmget.mockResolvedValueOnce([null, null])
+    await expect(userAgentPoolService.listRecentUserAgents(2)).resolves.toEqual([
+      {
+        userAgent: 'claude-cli/2.1.321 (external, cli)',
+        platform: 'unknown',
+        stainlessFingerprint: {},
+        detectionSource: 'user_agent',
+        lastSeenAt: 1775577600000
+      },
+      {
+        userAgent: 'claude-cli/2.1.340 (external, cli)',
+        platform: 'unknown',
+        stainlessFingerprint: {},
+        detectionSource: 'user_agent',
+        lastSeenAt: 1775577500000
+      }
+    ])
+  })
 })

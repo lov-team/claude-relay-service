@@ -26,6 +26,8 @@ const FINGERPRINT_CHAR_INDICES = [4, 7, 20]
 
 const CC_VERSION_RE = /cc_version=\d+\.\d+\.\d+/
 const CC_VERSION_FP_RE = /cc_version=\d+\.\d+\.\d+\.[0-9a-fA-F]{3}\b/
+const CC_VERSION_TOKEN_RE = /\bcc_version=[^\s;]+/
+const CC_THIRD_PARTY_ENTRYPOINT_RE = /\bcc_entrypoint=claude-(?:[a-z0-9]+-)+3p(?=[\s;]|$)/gi
 const BILLING_HEADER_PREFIX = 'x-anthropic-billing-header'
 
 /**
@@ -89,8 +91,36 @@ function buildBillingAttributionText(body, cliVersion) {
 }
 
 /**
+ * Strip third-party cc_entrypoint=claude-*-3p markers inside billing
+ * attribution system blocks while leaving non-billing blocks untouched.
+ */
+function sanitizeBillingHeaderEntrypoint(body) {
+  if (!body || !Array.isArray(body.system)) {
+    return body
+  }
+  let changed = false
+  const system = body.system.map((item) => {
+    if (
+      item &&
+      item.type === 'text' &&
+      typeof item.text === 'string' &&
+      item.text.trimStart().startsWith(BILLING_HEADER_PREFIX)
+    ) {
+      const next = item.text.replace(CC_THIRD_PARTY_ENTRYPOINT_RE, 'cc_entrypoint=cli')
+      if (next !== item.text) {
+        changed = true
+        return { ...item, text: next }
+      }
+    }
+    return item
+  })
+  return changed ? { ...body, system } : body
+}
+
+/**
  * Rewrite cc_version inside existing billing attribution system
- * blocks to match cliVersion, recomputing the fingerprint suffix.
+ * blocks to match cliVersion, recomputing the fingerprint suffix
+ * and sanitizing any third-party cc_entrypoint=claude-*-3p markers.
  * Only touches system[] blocks whose text starts with the billing
  * header prefix. Returns the (possibly new) body.
  */
@@ -106,13 +136,19 @@ function syncBillingHeaderVersion(body, cliVersion) {
       item &&
       item.type === 'text' &&
       typeof item.text === 'string' &&
-      item.text.startsWith(BILLING_HEADER_PREFIX)
+      item.text.trimStart().startsWith(BILLING_HEADER_PREFIX)
     ) {
-      // FP-suffixed and bare forms both get the fingerprinted form --
-      // real CLI always carries cc_version=X.Y.Z.{fp}.
-      const next = CC_VERSION_FP_RE.test(item.text)
-        ? item.text.replace(CC_VERSION_FP_RE, fingerprinted)
-        : item.text.replace(CC_VERSION_RE, fingerprinted)
+      // FP-suffixed, bare, and malformed version tokens all get the
+      // fingerprinted form -- real CLI always carries cc_version=X.Y.Z.{fp}.
+      let next
+      if (CC_VERSION_FP_RE.test(item.text)) {
+        next = item.text.replace(CC_VERSION_FP_RE, fingerprinted)
+      } else if (CC_VERSION_TOKEN_RE.test(item.text)) {
+        next = item.text.replace(CC_VERSION_TOKEN_RE, fingerprinted)
+      } else {
+        next = item.text.replace(CC_VERSION_RE, fingerprinted)
+      }
+      next = next.replace(CC_THIRD_PARTY_ENTRYPOINT_RE, 'cc_entrypoint=cli')
       if (next !== item.text) {
         changed = true
         return { ...item, text: next }
@@ -125,8 +161,10 @@ function syncBillingHeaderVersion(body, cliVersion) {
 
 module.exports = {
   BILLING_HEADER_PREFIX,
+  CC_THIRD_PARTY_ENTRYPOINT_RE,
   buildBillingAttributionText,
   computeClaudeCodeFingerprint,
   extractFirstUserText,
+  sanitizeBillingHeaderEntrypoint,
   syncBillingHeaderVersion
 }

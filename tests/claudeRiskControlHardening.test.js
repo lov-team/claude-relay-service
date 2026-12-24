@@ -121,11 +121,24 @@ describe('Claude risk-control hardening (relay side)', () => {
       claudeAccountService._resolveControlPlaneUserAgent({
         userAgent: 'claude-cli/2.1.99 (external, cli)'
       })
-    ).toBe('claude-cli/2.1.99 (external, cli)')
+    ).toBe(DEFAULT_CLAUDE_USER_AGENT)
+    expect(
+      claudeAccountService._resolveControlPlaneUserAgent({
+        userAgent: 'claude-cli/2.2.0 (external, cli)'
+      })
+    ).toBe('claude-cli/2.2.0 (external, cli)')
 
     const audit = claudeAccountService.auditAccountProxyRisks([
-      { id: 'a1', isActive: 'true', proxy: JSON.stringify({ type: 'socks5', host: '1.2.3.4', port: 1080 }) },
-      { id: 'a2', isActive: 'true', proxy: JSON.stringify({ type: 'socks5', host: '1.2.3.4', port: 1080 }) },
+      {
+        id: 'a1',
+        isActive: 'true',
+        proxy: JSON.stringify({ type: 'socks5', host: '1.2.3.4', port: 1080 })
+      },
+      {
+        id: 'a2',
+        isActive: 'true',
+        proxy: JSON.stringify({ type: 'socks5', host: '1.2.3.4', port: 1080 })
+      },
       { id: 'a3', isActive: 'true', proxy: '' },
       { id: 'a4', isActive: 'false', proxy: '' }
     ])

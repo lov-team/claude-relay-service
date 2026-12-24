@@ -450,7 +450,7 @@ describe('Claude relay cache_control ttl handling', () => {
     ).toBe('claude-cli/2.1.150 (external, sdk-cli)')
   })
 
-  test('preserves the client billing fingerprint for real Claude Code requests', () => {
+  test('preserves the client billing fingerprint while sanitizing third-party 3p entrypoints', () => {
     const billing =
       'x-anthropic-billing-header: cc_version=2.1.247.dd0; cc_entrypoint=claude-desktop-3p; cch=abc;'
     const body = {
@@ -466,7 +466,9 @@ describe('Claude relay cache_control ttl handling', () => {
 
     const processed = claudeRelayService._processRequestBody(body, null, true)
 
-    expect(processed.system[0].text).toBe(billing)
+    expect(processed.system[0].text).toBe(
+      'x-anthropic-billing-header: cc_version=2.1.247.dd0; cc_entrypoint=cli; cch=abc;'
+    )
   })
 
   test('keeps real Claude Code user agent when present', () => {

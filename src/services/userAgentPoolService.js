@@ -10,7 +10,8 @@ const MAX_USER_AGENT_LENGTH = 1024
 const MIN_CLAUDE_CODE_VERSION = '2.1.321'
 const DEFAULT_CLAUDE_USER_AGENT = `claude-cli/${MIN_CLAUDE_CODE_VERSION} (external, cli)`
 const DEFAULT_CONSOLE_USER_AGENT = DEFAULT_CLAUDE_USER_AGENT
-const STRICT_THREE_PART_SEMVER_RE = /^\d+\.\d+\.\d+$/
+const STRICT_THREE_PART_SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)$/
+const THIRD_PARTY_CLAUDE_MARKER_RE = /\bclaude-(?:[a-z0-9]+-)+3p\b/i
 
 class UserAgentPoolService {
   constructor() {
@@ -21,8 +22,64 @@ class UserAgentPoolService {
     return typeof version === 'string' && STRICT_THREE_PART_SEMVER_RE.test(version.trim())
   }
 
+  hasClaudeThirdPartyMarker(userAgent) {
+    if (typeof userAgent !== 'string' || !userAgent) {
+      return false
+    }
+    return THIRD_PARTY_CLAUDE_MARKER_RE.test(userAgent)
+  }
+
+  isPlausibleClaudeCliVersion(version) {
+    if (typeof version !== 'string') {
+      return false
+    }
+    const match = version.trim().match(STRICT_THREE_PART_SEMVER_RE)
+    if (!match) {
+      return false
+    }
+    const major = Number.parseInt(match[1], 10)
+    return Number.isInteger(major) && major >= 1 && major <= 9
+  }
+
+  isAcceptableClaudeCodeUserAgent(userAgent) {
+    const normalized = this.normalizeUserAgent(userAgent)
+    if (!normalized || this.hasClaudeThirdPartyMarker(normalized)) {
+      return false
+    }
+    const match = normalized.match(/^claude-cli\/(\d+\.\d+\.\d+)(?:\s+\([^\r\n]+\))?$/i)
+    if (!match) {
+      return false
+    }
+    return this.isPlausibleClaudeCliVersion(match[1])
+  }
+
+  sanitizeClaudeOAuthUserAgent(userAgent, fallbackUserAgent = null) {
+    const trimmed = this.normalizeUserAgent(userAgent)
+    if (!trimmed) {
+      return ''
+    }
+    const fallback = fallbackUserAgent || this.getDefaultClaudeUserAgent()
+
+    if (this.hasClaudeThirdPartyMarker(trimmed)) {
+      const cliMatch = trimmed.match(/^claude-cli\/([^\s]+)/i)
+      if (cliMatch && this.isPlausibleClaudeCliVersion(cliMatch[1])) {
+        return this.normalizeClaudeCodeUserAgent(`claude-cli/${cliMatch[1]} (external, cli)`)
+      }
+      return fallback
+    }
+
+    if (/^claude-cli\//i.test(trimmed)) {
+      const tokenMatch = trimmed.match(/^claude-cli\/([^\s]+)/i)
+      if (!tokenMatch || !this.isPlausibleClaudeCliVersion(tokenMatch[1])) {
+        return fallback
+      }
+    }
+
+    return this.normalizeClaudeCodeUserAgent(trimmed)
+  }
+
   setSyncedClaudeCodeVersion(version) {
-    if (!this.isStrictThreePartSemver(version)) {
+    if (!this.isPlausibleClaudeCliVersion(version)) {
       return null
     }
     const trimmed = version.trim()
@@ -83,7 +140,7 @@ class UserAgentPoolService {
 
   normalizeClaudeCodeUserAgent(userAgent) {
     const normalized = this.normalizeUserAgent(userAgent)
-    if (!/^claude-cli\/[\w.-]+\s+\(/i.test(normalized)) {
+    if (!/^claude-cli\/[\w.-]+(?:\s+\(|$)/i.test(normalized)) {
       return normalized
     }
 
@@ -140,12 +197,13 @@ class UserAgentPoolService {
   }
 
   async recordUserAgent(userAgent, clientHeaders = null) {
-    const normalized = this.normalizeClaudeCodeUserAgent(userAgent)
-    // UA 池只接受真实 Claude Code 格式，避免浏览器、curl 或网关 UA
-    // 成为新账号的固定上游身份。
-    if (!this.isClaudeCodeUserAgent(normalized)) {
+    const rawNormalized = this.normalizeUserAgent(userAgent)
+    // UA 池只接受真实且版本合理的 Claude Code 格式，拒绝浏览器、curl、
+    // 第三方 -3p 标记或 999.0.0 等异常版本进入新账号池。
+    if (!this.isAcceptableClaudeCodeUserAgent(rawNormalized)) {
       return null
     }
+    const normalized = this.normalizeClaudeCodeUserAgent(rawNormalized)
 
     const stainlessFingerprint = requestIdentityService.extractStainlessFingerprint(clientHeaders)
     const platform = this.detectPlatform(normalized, stainlessFingerprint)
@@ -180,12 +238,13 @@ class UserAgentPoolService {
         return null
       }
 
-      const userAgent = this.normalizeClaudeCodeUserAgent(entries[0])
+      const rawUserAgent = entries[0]
+      const userAgent = this.sanitizeClaudeOAuthUserAgent(rawUserAgent)
       if (!userAgent) {
         return null
       }
 
-      const metadataRaw = await client.hget(USER_AGENT_POOL_METADATA_KEY, userAgent)
+      const metadataRaw = await client.hget(USER_AGENT_POOL_METADATA_KEY, rawUserAgent)
       const metadata = this._parseMetadata(metadataRaw)
       return {
         userAgent,
@@ -212,18 +271,25 @@ class UserAgentPoolService {
       )
       const items = []
       const observations = []
+      const seenUserAgents = new Set()
       for (let index = 0; index < entries.length; index += 2) {
-        const userAgent = this.normalizeClaudeCodeUserAgent(entries[index])
-        if (!userAgent) {
+        const rawUserAgent = entries[index]
+        const userAgent = this.sanitizeClaudeOAuthUserAgent(rawUserAgent)
+        if (!userAgent || seenUserAgents.has(userAgent)) {
           continue
         }
-        observations.push({ userAgent, lastSeenAt: Number(entries[index + 1]) || null })
+        seenUserAgents.add(userAgent)
+        observations.push({
+          rawUserAgent,
+          userAgent,
+          lastSeenAt: Number(entries[index + 1]) || null
+        })
       }
       const metadataList =
         observations.length > 0
           ? await client.hmget(
               USER_AGENT_POOL_METADATA_KEY,
-              ...observations.map((item) => item.userAgent)
+              ...observations.map((item) => item.rawUserAgent)
             )
           : []
       for (let index = 0; index < observations.length; index += 1) {
@@ -251,7 +317,9 @@ class UserAgentPoolService {
     }
 
     const fallback = fallbackUserAgent || this.getDefaultClaudeUserAgent()
-    const userAgent = this.normalizeClaudeCodeUserAgent(fallback)
+    const userAgent =
+      this.sanitizeClaudeOAuthUserAgent(fallback, this.getDefaultClaudeUserAgent()) ||
+      this.getDefaultClaudeUserAgent()
     return {
       userAgent,
       platform: this.detectPlatform(userAgent),
@@ -280,3 +348,4 @@ module.exports.USER_AGENT_POOL_METADATA_KEY = USER_AGENT_POOL_METADATA_KEY
 module.exports.DEFAULT_CLAUDE_USER_AGENT = DEFAULT_CLAUDE_USER_AGENT
 module.exports.DEFAULT_CONSOLE_USER_AGENT = DEFAULT_CONSOLE_USER_AGENT
 module.exports.MIN_CLAUDE_CODE_VERSION = MIN_CLAUDE_CODE_VERSION
+module.exports.THIRD_PARTY_CLAUDE_MARKER_RE = THIRD_PARTY_CLAUDE_MARKER_RE

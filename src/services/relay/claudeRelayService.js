@@ -24,7 +24,11 @@ const { isStreamWritable } = require('../../utils/streamHelper')
 const upstreamErrorHelper = require('../../utils/upstreamErrorHelper')
 const metadataUserIdHelper = require('../../utils/metadataUserIdHelper')
 const { normalizeDateline } = require('../../utils/anthropicFingerprint')
-const { syncBillingHeaderVersion } = require('../../utils/claudeBillingFingerprint')
+const {
+  BILLING_HEADER_PREFIX,
+  sanitizeBillingHeaderEntrypoint,
+  syncBillingHeaderVersion
+} = require('../../utils/claudeBillingFingerprint')
 const { normalizeClaudeSseLine } = require('../../utils/claudeStreamSanitizer')
 const { logUpstreamRequest } = require('../../utils/upstreamRequestLogger')
 const {
@@ -651,6 +655,49 @@ class ClaudeRelayService {
     return typeof userAgent === 'string' && /^claude-cli\/[^\s]+\s+\(/i.test(userAgent)
   }
 
+  _extractBillingHeaderRawVersion(text) {
+    if (typeof text !== 'string') {
+      return null
+    }
+    const tokenMatch = text.match(/\bcc_version=([^\s;]+)/)
+    if (!tokenMatch) {
+      return null
+    }
+    return tokenMatch[1]
+  }
+
+  _extractPlausibleBillingHeaderVersion(text) {
+    const rawToken = this._extractBillingHeaderRawVersion(text)
+    if (!rawToken) {
+      return null
+    }
+    const parsedMatch = rawToken.match(/^(\d+\.\d+\.\d+)(?:\.[0-9a-fA-F]{3})?$/)
+    if (!parsedMatch) {
+      return null
+    }
+    const version = parsedMatch[1]
+    return userAgentPoolService.isPlausibleClaudeCliVersion(version) ? version : null
+  }
+
+  _hasImplausibleBillingHeaderVersion(requestPayload) {
+    const system = Array.isArray(requestPayload?.system) ? requestPayload.system : []
+    return system.some((item) => {
+      if (
+        !item ||
+        item.type !== 'text' ||
+        typeof item.text !== 'string' ||
+        !item.text.trimStart().startsWith(BILLING_HEADER_PREFIX)
+      ) {
+        return false
+      }
+      const rawToken = this._extractBillingHeaderRawVersion(item.text)
+      if (!rawToken) {
+        return false
+      }
+      return !this._extractPlausibleBillingHeaderVersion(item.text)
+    })
+  }
+
   _extractClaudeCodeUserAgentFromBillingHeader(requestPayload) {
     const system = Array.isArray(requestPayload?.system) ? requestPayload.system : []
     const billingItem = system.find(
@@ -665,15 +712,18 @@ class ClaudeRelayService {
       return null
     }
 
-    const versionMatch = billingItem.text.match(/\bcc_version=(\d+\.\d+\.\d+)/)
-    if (!versionMatch) {
+    const version = this._extractPlausibleBillingHeaderVersion(billingItem.text)
+    if (!version) {
       return null
     }
 
-    const entrypointMatch = billingItem.text.match(/\bcc_entrypoint=([^;]+)/)
-    const entrypoint =
+    const entrypointMatch = billingItem.text.match(/\bcc_entrypoint=([^;\s]+)/)
+    const rawEntrypoint =
       entrypointMatch && entrypointMatch[1].trim() ? entrypointMatch[1].trim() : 'cli'
-    return `claude-cli/${versionMatch[1]} (external, ${entrypoint})`
+    const entrypoint = userAgentPoolService.hasClaudeThirdPartyMarker(rawEntrypoint)
+      ? 'cli'
+      : rawEntrypoint
+    return `claude-cli/${version} (external, ${entrypoint})`
   }
 
   _resolveClaudeUserAgent(
@@ -690,17 +740,22 @@ class ClaudeRelayService {
         ? userAgentPoolService.getDefaultClaudeUserAgent()
         : LEGACY_CLAUDE_USER_AGENT_FALLBACK
     if (accountUserAgentMode === 'pinned' && typeof accountUA === 'string' && accountUA.trim()) {
-      resolved = userAgentPoolService.normalizeClaudeCodeUserAgent(accountUA)
+      resolved = userAgentPoolService.sanitizeClaudeOAuthUserAgent(accountUA, defaultUA)
     } else if (unifiedUA) {
-      // 没有 pinned 身份的存量账号继续沿用原 unified UA 行为。
-      resolved = userAgentPoolService.normalizeClaudeCodeUserAgent(unifiedUA)
+      // 没有 pinned 身份的存量账号继续沿用原 unified UA 行为，并在读取时净化异常标识。
+      resolved = userAgentPoolService.sanitizeClaudeOAuthUserAgent(unifiedUA, defaultUA)
     } else {
       const userAgent = headers?.['user-agent'] || headers?.['User-Agent']
-      if (typeof userAgent === 'string' && /^claude-cli\/[^\s]+\s+\(/i.test(userAgent)) {
-        resolved = userAgentPoolService.normalizeClaudeCodeUserAgent(userAgent)
+      if (
+        typeof userAgent === 'string' &&
+        (/^claude-cli\//i.test(userAgent.trim()) ||
+          userAgentPoolService.hasClaudeThirdPartyMarker(userAgent))
+      ) {
+        resolved = userAgentPoolService.sanitizeClaudeOAuthUserAgent(userAgent, defaultUA)
       } else if (isRealClaudeCode) {
-        resolved = userAgentPoolService.normalizeClaudeCodeUserAgent(
-          this._extractClaudeCodeUserAgentFromBillingHeader(requestPayload) || defaultUA
+        resolved = userAgentPoolService.sanitizeClaudeOAuthUserAgent(
+          this._extractClaudeCodeUserAgentFromBillingHeader(requestPayload) || defaultUA,
+          defaultUA
         )
       } else {
         resolved = userAgent || defaultUA
@@ -2524,6 +2579,17 @@ class ClaudeRelayService {
 
     sanitizeOpenCodeSystemPrompt(processedBody)
 
+    if (Array.isArray(processedBody.system)) {
+      const sanitizedBilling = sanitizeBillingHeaderEntrypoint(processedBody)
+      if (sanitizedBilling !== processedBody) {
+        processedBody.system = sanitizedBilling.system
+      }
+      if (this._hasImplausibleBillingHeaderVersion(processedBody)) {
+        const safeVersion = userAgentPoolService.getEffectiveMinClaudeCodeVersion()
+        processedBody.system = syncBillingHeaderVersion(processedBody, safeVersion).system
+      }
+    }
+
     // 非 Claude Code 请求只补身份前缀，不伪造计费指纹。
     // 本地重算的 cc_version.{fp} 对不上上游校验时，本身就是第三方信号。
     // 客户端自己带来的指纹在真实 CC 路径上原样保留。
@@ -2684,7 +2750,8 @@ class ClaudeRelayService {
     // 避免下游对齐逻辑把 UA 降回旧版本触发上游 version_too_old。
     // 指纹用真机同款盐值/算法重算，保证 cc_version.{fp} 仍然是一对。
     if (isRealClaudeCode && account?.userAgentMode === 'pinned') {
-      const pinnedVersion = userAgentPoolService.extractClaudeCodeVersion(account.userAgent)
+      const sanitizedPinnedUA = userAgentPoolService.sanitizeClaudeOAuthUserAgent(account.userAgent)
+      const pinnedVersion = userAgentPoolService.extractClaudeCodeVersion(sanitizedPinnedUA)
       const billingVersion = userAgentPoolService.extractClaudeCodeVersion(
         this._extractClaudeCodeUserAgentFromBillingHeader(processedBody)
       )
@@ -5408,15 +5475,17 @@ class ClaudeRelayService {
     const CACHE_KEY = 'claude_code_user_agent:daily'
     const TTL = 90000 // 25小时
 
-    // ⚠️ 重要：这里通过正则表达式判断是否为 Claude Code 客户端
-    // 如果未来 Claude Code 的 User-Agent 格式发生变化，需要更新这个正则表达式
-    // 当前已知格式：claude-cli/1.0.102 (external, cli)
-    const CLAUDE_CODE_UA_PATTERN = /^claude-cli\/[\d.]+\s+\(/i
-
+    const defaultUA =
+      typeof userAgentPoolService.getDefaultClaudeUserAgent === 'function'
+        ? userAgentPoolService.getDefaultClaudeUserAgent()
+        : LEGACY_CLAUDE_USER_AGENT_FALLBACK
     const clientUA = clientHeaders?.['user-agent'] || clientHeaders?.['User-Agent']
-    let cachedUA = await redis.client.get(CACHE_KEY)
+    const rawCachedUA = await redis.client.get(CACHE_KEY)
+    let cachedUA = rawCachedUA
+      ? userAgentPoolService.sanitizeClaudeOAuthUserAgent(rawCachedUA, defaultUA)
+      : null
 
-    if (clientUA && CLAUDE_CODE_UA_PATTERN.test(clientUA)) {
+    if (clientUA && userAgentPoolService.isAcceptableClaudeCodeUserAgent(clientUA)) {
       if (!cachedUA) {
         // 没有缓存，直接存储
         const normalizedClientUA = userAgentPoolService.normalizeClaudeCodeUserAgent(clientUA)
@@ -5440,7 +5509,7 @@ class ClaudeRelayService {
       }
     }
 
-    return cachedUA ? userAgentPoolService.normalizeClaudeCodeUserAgent(cachedUA) : null // 没有缓存返回 null
+    return cachedUA ? userAgentPoolService.sanitizeClaudeOAuthUserAgent(cachedUA, defaultUA) : null
   }
 
   // 🔄 比较Claude Code版本号，判断是否需要更新

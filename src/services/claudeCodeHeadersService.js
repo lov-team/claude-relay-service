@@ -120,10 +120,9 @@ class ClaudeCodeHeadersService {
     try {
       const extractedHeaders = this.extractClaudeCodeHeaders(clientHeaders)
 
-      // 检查是否有 user-agent
+      // 检查是否有合法的 Claude Code user-agent（拒绝第三方 -3p 标记及异常版本）
       const userAgent = extractedHeaders['user-agent']
-      if (!userAgent || !/^claude-cli\/[\d.]+\s+\(/i.test(userAgent)) {
-        // 不是 Claude Code 的请求，不存储
+      if (!userAgent || !userAgentPoolService.isAcceptableClaudeCodeUserAgent(userAgent)) {
         return
       }
 
@@ -141,11 +140,14 @@ class ClaudeCodeHeadersService {
 
       if (currentData) {
         const current = JSON.parse(currentData)
-        const currentVersion = this.extractVersionFromUserAgent(current.headers['user-agent'])
+        const currentUserAgent = current?.headers?.['user-agent']
+        if (userAgentPoolService.isAcceptableClaudeCodeUserAgent(currentUserAgent)) {
+          const currentVersion = this.extractVersionFromUserAgent(currentUserAgent)
 
-        // 只有新版本更高时才更新
-        if (this.compareVersions(version, currentVersion) <= 0) {
-          return
+          // 只有新版本更高时才更新（若旧缓存已被污染则允许直接覆盖修复）
+          if (this.compareVersions(version, currentVersion) <= 0) {
+            return
+          }
         }
       }
 
@@ -172,14 +174,16 @@ class ClaudeCodeHeadersService {
    */
   async getAccountHeaders(accountId) {
     const cacheKey = `claude_code_headers:${accountId}`
+    const defaultUserAgent = this._getDefaultHeaders()['user-agent']
 
     // 检查内存缓存
     const cached = getCachedConfig(cacheKey)
     if (cached) {
       const normalizedCached = { ...cached }
       if (normalizedCached['user-agent']) {
-        normalizedCached['user-agent'] = userAgentPoolService.normalizeClaudeCodeUserAgent(
-          normalizedCached['user-agent']
+        normalizedCached['user-agent'] = userAgentPoolService.sanitizeClaudeOAuthUserAgent(
+          normalizedCached['user-agent'],
+          defaultUserAgent
         )
       }
       return normalizedCached
@@ -196,8 +200,9 @@ class ClaudeCodeHeadersService {
         // 缓存到内存
         const normalizedHeaders = { ...parsed.headers }
         if (normalizedHeaders['user-agent']) {
-          normalizedHeaders['user-agent'] = userAgentPoolService.normalizeClaudeCodeUserAgent(
-            normalizedHeaders['user-agent']
+          normalizedHeaders['user-agent'] = userAgentPoolService.sanitizeClaudeOAuthUserAgent(
+            normalizedHeaders['user-agent'],
+            defaultUserAgent
           )
         }
         setCachedConfig(cacheKey, normalizedHeaders, this.headersCacheTtl)

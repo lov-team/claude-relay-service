@@ -116,7 +116,7 @@ class ClaudeAccountService {
     } = options
 
     const accountId = uuidv4()
-    const normalizedUserAgent = userAgentPoolService.normalizeClaudeCodeUserAgent(userAgent)
+    const normalizedUserAgent = userAgentPoolService.sanitizeClaudeOAuthUserAgent(userAgent)
     const assignedUserAgent = normalizedUserAgent
       ? {
           userAgent: normalizedUserAgent,
@@ -1086,7 +1086,7 @@ class ClaudeAccountService {
           } else if (field === 'proxy') {
             updatedData[field] = value ? JSON.stringify(value) : ''
           } else if (field === 'userAgent') {
-            const normalizedUserAgent = userAgentPoolService.normalizeClaudeCodeUserAgent(value)
+            const normalizedUserAgent = userAgentPoolService.sanitizeClaudeOAuthUserAgent(value)
             updatedData.userAgent = normalizedUserAgent || DEFAULT_CLAUDE_USER_AGENT
             updatedData.userAgentPlatform = userAgentPoolService.detectPlatform(
               updatedData.userAgent
@@ -1555,7 +1555,14 @@ class ClaudeAccountService {
   // 🌐 创建代理agent（使用统一的代理工具）
   _resolveControlPlaneUserAgent(accountData) {
     const pinned = typeof accountData?.userAgent === 'string' ? accountData.userAgent.trim() : ''
-    return pinned || DEFAULT_CLAUDE_USER_AGENT
+    const defaultUA =
+      typeof userAgentPoolService.getDefaultClaudeUserAgent === 'function'
+        ? userAgentPoolService.getDefaultClaudeUserAgent()
+        : DEFAULT_CLAUDE_USER_AGENT
+    if (!pinned) {
+      return defaultUA
+    }
+    return userAgentPoolService.sanitizeClaudeOAuthUserAgent(pinned, defaultUA) || defaultUA
   }
 
   _getDirectControlPlaneHttpsAgent() {
