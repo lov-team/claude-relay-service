@@ -91,7 +91,9 @@ jest.mock('../src/services/scheduler/unifiedClaudeScheduler', () => ({
   markAccountUnauthorized: jest.fn(async () => undefined),
   markAccountRateLimited: jest.fn(async () => ({ success: true })),
   isAccountRateLimited: jest.fn(async () => false),
-  removeAccountRateLimit: jest.fn(async () => undefined)
+  removeAccountRateLimit: jest.fn(async () => undefined),
+  markRecentTransient403: jest.fn(),
+  clearRecentTransient403: jest.fn()
 }))
 
 jest.mock('../src/services/claudeCodeHeadersService', () => ({
@@ -750,5 +752,122 @@ describe('Claude relay non-ban HTTP 403 handling', () => {
         type: 'invalid_request_error'
       }
     })
+  })
+
+  test('non-stream non-ban 403 calls markRecentTransient403 without markTempUnavailable, and subsequent 200 clears it via clearRecentTransient403', async () => {
+    const flakyAccountId = 'acct-transient-nonstream-1'
+    const healthyAccountId = 'acct-transient-nonstream-2'
+
+    unifiedClaudeScheduler.selectAccountForApiKey
+      .mockResolvedValueOnce({ accountId: flakyAccountId, accountType: 'claude-official' })
+      .mockResolvedValueOnce({ accountId: healthyAccountId, accountType: 'claude-official' })
+      .mockResolvedValueOnce({ accountId: flakyAccountId, accountType: 'claude-official' })
+
+    const okBody = JSON.stringify({
+      id: 'msg_200_recover',
+      type: 'message',
+      role: 'assistant',
+      model: 'claude-opus-4-6',
+      content: [{ type: 'text', text: 'OK' }],
+      usage: { input_tokens: 10, output_tokens: 4 }
+    })
+
+    queueUpstreamResponses([
+      {
+        statusCode: 403,
+        headers: { 'content-type': 'application/json', 'request-id': 'req_403_mark' },
+        body: NON_BAN_403_BODY
+      },
+      {
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: okBody
+      },
+      {
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: okBody
+      }
+    ])
+
+    const failoverRes = await claudeRelayService.relayRequest(
+      baseRequestBody,
+      apiKeyData,
+      null,
+      null,
+      clientHeaders
+    )
+    expect(failoverRes.statusCode).toBe(200)
+    expect(upstreamErrorHelper.markTempUnavailable).not.toHaveBeenCalled()
+    expect(unifiedClaudeScheduler.markRecentTransient403).toHaveBeenCalledTimes(1)
+    expect(unifiedClaudeScheduler.markRecentTransient403).toHaveBeenCalledWith(flakyAccountId)
+    expect(unifiedClaudeScheduler.clearRecentTransient403).toHaveBeenCalledTimes(1)
+    expect(unifiedClaudeScheduler.clearRecentTransient403).toHaveBeenCalledWith(healthyAccountId)
+
+    const recoveredRes = await claudeRelayService.relayRequest(
+      baseRequestBody,
+      apiKeyData,
+      null,
+      null,
+      clientHeaders
+    )
+    expect(recoveredRes.statusCode).toBe(200)
+    expect(unifiedClaudeScheduler.clearRecentTransient403).toHaveBeenCalledWith(flakyAccountId)
+  })
+
+  test('stream non-ban 403 calls markRecentTransient403 without markTempUnavailable, and subsequent stream 200 clears it via clearRecentTransient403', async () => {
+    const flakyAccountId = 'acct-transient-stream-1'
+    const healthyAccountId = 'acct-transient-stream-2'
+
+    unifiedClaudeScheduler.selectAccountForApiKey
+      .mockResolvedValueOnce({ accountId: flakyAccountId, accountType: 'claude-official' })
+      .mockResolvedValueOnce({ accountId: healthyAccountId, accountType: 'claude-official' })
+      .mockResolvedValueOnce({ accountId: flakyAccountId, accountType: 'claude-official' })
+
+    queueUpstreamResponses([
+      {
+        statusCode: 403,
+        headers: { 'content-type': 'application/json', 'request-id': 'req_stream_403_mark' },
+        body: NON_BAN_403_BODY
+      },
+      {
+        statusCode: 200,
+        headers: { 'content-type': 'text/event-stream' },
+        body: buildSse200Body('Healthy stream')
+      },
+      {
+        statusCode: 200,
+        headers: { 'content-type': 'text/event-stream' },
+        body: buildSse200Body('Recovered flaky stream')
+      }
+    ])
+
+    const firstStream = createMockResponseStream()
+    await claudeRelayService.relayStreamRequestWithUsageCapture(
+      baseRequestBody,
+      apiKeyData,
+      firstStream,
+      clientHeaders,
+      null
+    )
+
+    expect(firstStream.statusCode).toBe(200)
+    expect(upstreamErrorHelper.markTempUnavailable).not.toHaveBeenCalled()
+    expect(unifiedClaudeScheduler.markRecentTransient403).toHaveBeenCalledTimes(1)
+    expect(unifiedClaudeScheduler.markRecentTransient403).toHaveBeenCalledWith(flakyAccountId)
+    expect(unifiedClaudeScheduler.clearRecentTransient403).toHaveBeenCalledTimes(1)
+    expect(unifiedClaudeScheduler.clearRecentTransient403).toHaveBeenCalledWith(healthyAccountId)
+
+    const secondStream = createMockResponseStream()
+    await claudeRelayService.relayStreamRequestWithUsageCapture(
+      baseRequestBody,
+      apiKeyData,
+      secondStream,
+      clientHeaders,
+      null
+    )
+
+    expect(secondStream.statusCode).toBe(200)
+    expect(unifiedClaudeScheduler.clearRecentTransient403).toHaveBeenCalledWith(flakyAccountId)
   })
 })

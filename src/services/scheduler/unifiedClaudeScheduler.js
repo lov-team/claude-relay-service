@@ -20,6 +20,7 @@ const accountNurtureConfigService = require('../accountNurtureConfigService')
 
 const MAX_USAGE_SNAPSHOT_STALE_MS = 24 * 60 * 60 * 1000
 const HEADROOM_TIE_BREAK_MIN_DIFF_PERCENT = 5
+const TRANSIENT_403_SOFT_DEPRIORITIZE_MS = 15 * 1000
 
 /**
  * Check if account is Pro (not Max)
@@ -57,6 +58,61 @@ function normalizeExcludeAccountIds(value) {
 class UnifiedClaudeScheduler {
   constructor() {
     this.SESSION_MAPPING_PREFIX = 'unified_claude_session_mapping:'
+    this.recentTransient403Until = new Map()
+  }
+
+  markRecentTransient403(
+    accountId,
+    ttlMs = TRANSIENT_403_SOFT_DEPRIORITIZE_MS,
+    nowMs = Date.now()
+  ) {
+    const durationMs = Number(ttlMs)
+    if (!accountId || !Number.isFinite(durationMs) || durationMs <= 0) {
+      return
+    }
+    for (const [key, until] of this.recentTransient403Until.entries()) {
+      if (until <= nowMs) {
+        this.recentTransient403Until.delete(key)
+      }
+    }
+    this.recentTransient403Until.set(String(accountId), nowMs + durationMs)
+  }
+
+  clearRecentTransient403(accountId) {
+    if (!accountId) {
+      return
+    }
+    this.recentTransient403Until.delete(String(accountId))
+  }
+
+  hasRecentTransient403(accountId, nowMs = Date.now()) {
+    if (!accountId) {
+      return false
+    }
+    const key = String(accountId)
+    const until = this.recentTransient403Until.get(key)
+    if (until === undefined) {
+      return false
+    }
+    if (until <= nowMs) {
+      this.recentTransient403Until.delete(key)
+      return false
+    }
+    return true
+  }
+
+  _preferWithoutRecentTransient403(accounts, nowMs = Date.now()) {
+    if (
+      !Array.isArray(accounts) ||
+      accounts.length <= 1 ||
+      this.recentTransient403Until.size === 0
+    ) {
+      return accounts
+    }
+    const preferred = accounts.filter(
+      (acc) => !this.hasRecentTransient403(acc?.accountId || acc?.id, nowMs)
+    )
+    return preferred.length > 0 ? preferred : accounts
   }
 
   _preferSamePlatform(accounts, requestPlatform) {
@@ -228,44 +284,64 @@ class UnifiedClaudeScheduler {
         numericCount += 1
       }
     }
-    if (numericCount < 2) {
-      return baseSorted
+    let ordered = baseSorted
+    if (numericCount >= 2) {
+      const result = []
+      let idx = 0
+      while (idx < baseSorted.length) {
+        const groupPriority = parseInt(baseSorted[idx].priority, 10) || 50
+        let end = idx + 1
+        while (
+          end < baseSorted.length &&
+          (parseInt(baseSorted[end].priority, 10) || 50) === groupPriority
+        ) {
+          end += 1
+        }
+
+        const group = baseSorted.slice(idx, end)
+        const numericPositions = []
+        const numericItems = []
+        for (let i = 0; i < group.length; i += 1) {
+          if (utilByAccount.get(group[i]) !== null) {
+            numericPositions.push(i)
+            numericItems.push(group[i])
+          }
+        }
+
+        if (numericItems.length >= 2) {
+          const orderedNumeric = this._orderByHeadroomBandsPreservingLru(
+            numericItems,
+            utilByAccount
+          )
+          for (let i = 0; i < numericPositions.length; i += 1) {
+            group[numericPositions[i]] = orderedNumeric[i]
+          }
+        }
+
+        result.push(...group)
+        idx = end
+      }
+      ordered = result
     }
 
-    const result = []
-    let idx = 0
-    while (idx < baseSorted.length) {
-      const groupPriority = parseInt(baseSorted[idx].priority, 10) || 50
-      let end = idx + 1
-      while (
-        end < baseSorted.length &&
-        (parseInt(baseSorted[end].priority, 10) || 50) === groupPriority
-      ) {
-        end += 1
-      }
-
-      const group = baseSorted.slice(idx, end)
-      const numericPositions = []
-      const numericItems = []
-      for (let i = 0; i < group.length; i += 1) {
-        if (utilByAccount.get(group[i]) !== null) {
-          numericPositions.push(i)
-          numericItems.push(group[i])
-        }
-      }
-
-      if (numericItems.length >= 2) {
-        const orderedNumeric = this._orderByHeadroomBandsPreservingLru(numericItems, utilByAccount)
-        for (let i = 0; i < numericPositions.length; i += 1) {
-          group[numericPositions[i]] = orderedNumeric[i]
-        }
-      }
-
-      result.push(...group)
-      idx = end
+    if (this.recentTransient403Until.size === 0) {
+      return ordered
     }
 
-    return result
+    const preferred = []
+    const deprioritized = []
+    for (const acc of ordered) {
+      if (this.hasRecentTransient403(acc?.accountId || acc?.id, nowMs)) {
+        deprioritized.push(acc)
+      } else {
+        preferred.push(acc)
+      }
+    }
+
+    if (preferred.length > 0 && deprioritized.length > 0) {
+      return [...preferred, ...deprioritized]
+    }
+    return ordered
   }
 
   _orderByHeadroomBandsPreservingLru(numericItems, utilByAccount) {
@@ -884,7 +960,8 @@ class UnifiedClaudeScheduler {
       }
 
       const nurtureConfig = await this._loadNurtureConfigSafe()
-      const platformAccounts = this._preferSamePlatform(availableAccounts, requestPlatform)
+      const nonTransient403Accounts = this._preferWithoutRecentTransient403(availableAccounts)
+      const platformAccounts = this._preferSamePlatform(nonTransient403Accounts, requestPlatform)
       const softFilteredAccounts = this._filterBySoftUsageThreshold(platformAccounts, nurtureConfig)
       const sortedAccounts = this._sortAccountsWithHeadroomTieBreak(softFilteredAccounts)
 
@@ -2432,7 +2509,8 @@ class UnifiedClaudeScheduler {
         this._throwNoAvailableAccountsError(`no schedulable member in group ${group.name}`)
       }
 
-      const platformAccounts = this._preferSamePlatform(availableAccounts, requestPlatform)
+      const nonTransient403Accounts = this._preferWithoutRecentTransient403(availableAccounts)
+      const platformAccounts = this._preferSamePlatform(nonTransient403Accounts, requestPlatform)
       const softFilteredAccounts = this._filterBySoftUsageThreshold(platformAccounts, nurtureConfig)
       const sortedAccounts = this._sortAccountsWithHeadroomTieBreak(softFilteredAccounts)
 
@@ -2714,3 +2792,4 @@ class UnifiedClaudeScheduler {
 }
 
 module.exports = new UnifiedClaudeScheduler()
+module.exports.TRANSIENT_403_SOFT_DEPRIORITIZE_MS = TRANSIENT_403_SOFT_DEPRIORITIZE_MS

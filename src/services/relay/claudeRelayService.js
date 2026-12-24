@@ -593,6 +593,9 @@ class ClaudeRelayService {
         }
       )
     ).catch(() => {})
+    if (typeof unifiedClaudeScheduler.markRecentTransient403 === 'function') {
+      unifiedClaudeScheduler.markRecentTransient403(accountId)
+    }
     if (sessionHash) {
       await Promise.resolve(unifiedClaudeScheduler.clearSessionMapping(sessionHash)).catch(() => {})
     }
@@ -2249,6 +2252,9 @@ class ClaudeRelayService {
         // 请求成功，清除401和500错误计数
         await this.clearUnauthorizedErrors(accountId)
         await claudeAccountService.clearInternalErrors(accountId)
+        if (typeof unifiedClaudeScheduler.clearRecentTransient403 === 'function') {
+          unifiedClaudeScheduler.clearRecentTransient403(accountId)
+        }
         // 如果请求成功，检查并移除限流状态
         const isRateLimited = await unifiedClaudeScheduler.isAccountRateLimited(
           accountId,
@@ -5480,6 +5486,9 @@ class ClaudeRelayService {
             // 请求成功，清除401和500错误计数
             await this.clearUnauthorizedErrors(accountId)
             await claudeAccountService.clearInternalErrors(accountId)
+            if (typeof unifiedClaudeScheduler.clearRecentTransient403 === 'function') {
+              unifiedClaudeScheduler.clearRecentTransient403(accountId)
+            }
             // 如果请求成功，检查并移除限流状态
             const isRateLimited = await unifiedClaudeScheduler.isAccountRateLimited(
               accountId,

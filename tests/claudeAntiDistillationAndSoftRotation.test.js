@@ -175,6 +175,13 @@ describe('Claude account anti-distillation protection and headroom-aware soft ro
     mockActiveClientSafe = mockRedisClient
     mockNurtureConfig.antiDistillation = { ...DEFAULT_ANTI_DISTILLATION_CONFIG }
     mockNurtureConfig.switchAtUsagePercent = null
+    if (typeof unifiedClaudeScheduler.recentTransient403Until?.clear === 'function') {
+      unifiedClaudeScheduler.recentTransient403Until.clear()
+    }
+  })
+
+  afterEach(() => {
+    jest.restoreAllMocks()
   })
 
   describe('claudeAntiDistillationService and config normalization', () => {
@@ -564,6 +571,248 @@ describe('Claude account anti-distillation protection and headroom-aware soft ro
         'claude-sonnet-4-5'
       )
       expect(headroomWinner.accountId).toBe('acct-idle-newer')
+    })
+  })
+
+  describe('Transient non-ban 403 soft deprioritization (15s window)', () => {
+    test('exports 15s constant and moves 3 higher-ranked transient-403 accounts behind a 4th healthy account when numericCount < 2 in global and group pools', async () => {
+      expect(unifiedClaudeScheduler.TRANSIENT_403_SOFT_DEPRIORITIZE_MS).toBe(15 * 1000)
+
+      mockClaudeAccounts.push(
+        makeAccount('acct-p10', { priority: '10' }),
+        makeAccount('acct-p20', { priority: '20' }),
+        makeAccount('acct-p30', { priority: '30' }),
+        makeAccount('acct-p50', { priority: '50' })
+      )
+
+      const baseline = await unifiedClaudeScheduler.selectAccountForApiKey(
+        { id: 'key-403-pool', name: 'Pool Key' },
+        null,
+        'claude-sonnet-4-5'
+      )
+      expect(baseline.accountId).toBe('acct-p10')
+
+      unifiedClaudeScheduler.markRecentTransient403('acct-p10')
+      unifiedClaudeScheduler.markRecentTransient403('acct-p20')
+      unifiedClaudeScheduler.markRecentTransient403('acct-p30')
+
+      const globalHealthyFirst = await unifiedClaudeScheduler.selectAccountForApiKey(
+        { id: 'key-403-pool', name: 'Pool Key' },
+        null,
+        'claude-sonnet-4-5'
+      )
+      expect(globalHealthyFirst.accountId).toBe('acct-p50')
+
+      accountGroupService.getGroup.mockResolvedValue({
+        id: 'g-403',
+        name: 'Group 403',
+        platform: 'claude'
+      })
+      accountGroupService.getGroupMembers.mockResolvedValue([
+        'acct-p10',
+        'acct-p20',
+        'acct-p30',
+        'acct-p50'
+      ])
+
+      const groupHealthyFirst = await unifiedClaudeScheduler.selectAccountForApiKey(
+        { id: 'key-403-grp', name: 'Group Key', claudeAccountId: 'group:g-403' },
+        null,
+        'claude-sonnet-4-5'
+      )
+      expect(groupHealthyFirst.accountId).toBe('acct-p50')
+
+      unifiedClaudeScheduler.markRecentTransient403('acct-p50')
+      const allMarkedFallback = await unifiedClaudeScheduler.selectAccountForApiKey(
+        { id: 'key-403-pool', name: 'Pool Key' },
+        null,
+        'claude-sonnet-4-5'
+      )
+      expect(allMarkedFallback.accountId).toBe('acct-p10')
+    })
+
+    test('deprioritizes transient-403 account during headroom tie-breaking and restores front priority after 15s expiry or clearRecentTransient403', async () => {
+      const baseNowMs = Date.parse('2026-07-02T00:00:00.000Z')
+      const nowSpy = jest.spyOn(Date, 'now').mockReturnValue(baseNowMs)
+
+      mockClaudeAccounts.push(
+        makeAccount('acct-cool', {
+          priority: '50',
+          lastUsedAt: '2026-07-01T02:00:00.000Z',
+          claudeUsage: {
+            updatedAt: '2026-07-01T23:55:00.000Z',
+            fiveHour: { utilization: 15 },
+            sevenDay: { utilization: 20 }
+          }
+        }),
+        makeAccount('acct-warm', {
+          priority: '50',
+          lastUsedAt: '2026-07-01T01:00:00.000Z',
+          claudeUsage: {
+            updatedAt: '2026-07-01T23:55:00.000Z',
+            fiveHour: { utilization: 45 },
+            sevenDay: { utilization: 30 }
+          }
+        })
+      )
+
+      const beforeMark = await unifiedClaudeScheduler.selectAccountForApiKey(
+        { id: 'key-403-headroom', name: 'Headroom Key' },
+        null,
+        'claude-sonnet-4-5'
+      )
+      expect(beforeMark.accountId).toBe('acct-cool')
+
+      unifiedClaudeScheduler.markRecentTransient403('acct-cool')
+
+      nowSpy.mockReturnValue(baseNowMs + 14 * 1000 + 999)
+      expect(unifiedClaudeScheduler.hasRecentTransient403('acct-cool')).toBe(true)
+      const duringWindow = await unifiedClaudeScheduler.selectAccountForApiKey(
+        { id: 'key-403-headroom', name: 'Headroom Key' },
+        null,
+        'claude-sonnet-4-5'
+      )
+      expect(duringWindow.accountId).toBe('acct-warm')
+
+      nowSpy.mockReturnValue(baseNowMs + 15 * 1000)
+      expect(unifiedClaudeScheduler.hasRecentTransient403('acct-cool')).toBe(false)
+      const afterExpiry = await unifiedClaudeScheduler.selectAccountForApiKey(
+        { id: 'key-403-headroom', name: 'Headroom Key' },
+        null,
+        'claude-sonnet-4-5'
+      )
+      expect(afterExpiry.accountId).toBe('acct-cool')
+
+      unifiedClaudeScheduler.markRecentTransient403('acct-cool')
+      nowSpy.mockReturnValue(baseNowMs + 16 * 1000)
+      const remarked = await unifiedClaudeScheduler.selectAccountForApiKey(
+        { id: 'key-403-headroom', name: 'Headroom Key' },
+        null,
+        'claude-sonnet-4-5'
+      )
+      expect(remarked.accountId).toBe('acct-warm')
+
+      unifiedClaudeScheduler.clearRecentTransient403('acct-cool')
+      expect(unifiedClaudeScheduler.hasRecentTransient403('acct-cool')).toBe(false)
+      const afterClear = await unifiedClaudeScheduler.selectAccountForApiKey(
+        { id: 'key-403-headroom', name: 'Headroom Key' },
+        null,
+        'claude-sonnet-4-5'
+      )
+      expect(afterClear.accountId).toBe('acct-cool')
+    })
+
+    test('keeps sole eligible account selectable in 1-account global and group pools and ignores invalid mark/clear inputs', async () => {
+      mockClaudeAccounts.push(makeAccount('acct-sole', { priority: '50' }))
+
+      unifiedClaudeScheduler.markRecentTransient403('acct-sole')
+      expect(unifiedClaudeScheduler.hasRecentTransient403('acct-sole')).toBe(true)
+
+      const globalSole = await unifiedClaudeScheduler.selectAccountForApiKey(
+        { id: 'key-sole', name: 'Sole Key' },
+        null,
+        'claude-sonnet-4-5'
+      )
+      expect(globalSole).toEqual({
+        accountId: 'acct-sole',
+        accountType: 'claude-official'
+      })
+
+      accountGroupService.getGroup.mockResolvedValue({
+        id: 'g-sole',
+        name: 'Sole Group',
+        platform: 'claude'
+      })
+      accountGroupService.getGroupMembers.mockResolvedValue(['acct-sole'])
+
+      const groupSole = await unifiedClaudeScheduler.selectAccountForApiKey(
+        { id: 'key-sole-grp', name: 'Sole Group Key', claudeAccountId: 'group:g-sole' },
+        null,
+        'claude-sonnet-4-5'
+      )
+      expect(groupSole).toEqual({
+        accountId: 'acct-sole',
+        accountType: 'claude-official'
+      })
+
+      unifiedClaudeScheduler.markRecentTransient403('')
+      unifiedClaudeScheduler.markRecentTransient403(null)
+      unifiedClaudeScheduler.markRecentTransient403('acct-bad-ttl', 0)
+      unifiedClaudeScheduler.markRecentTransient403('acct-bad-ttl', -1000)
+      expect(unifiedClaudeScheduler.hasRecentTransient403('acct-bad-ttl')).toBe(false)
+      expect(() => unifiedClaudeScheduler.clearRecentTransient403(null)).not.toThrow()
+    })
+
+    test('deprioritizes transient-403 accounts before soft platform matching and switchAtUsagePercent filtering in global and group pools', async () => {
+      mockNurtureConfig.switchAtUsagePercent = 80
+      mockClaudeAccounts.push(
+        makeAccount('acct-mac-low-403', {
+          priority: '50',
+          userAgentPlatform: 'mac',
+          claudeUsage: {
+            updatedAt: new Date().toISOString(),
+            fiveHour: { utilization: 20 },
+            sevenDay: { utilization: 20 }
+          }
+        }),
+        makeAccount('acct-linux-high-healthy', {
+          priority: '50',
+          userAgentPlatform: 'linux',
+          claudeUsage: {
+            updatedAt: new Date().toISOString(),
+            fiveHour: { utilization: 85 },
+            sevenDay: { utilization: 30 }
+          }
+        })
+      )
+
+      const macHeaders = {
+        'user-agent': 'claude-cli/2.1.76 (external, cli)',
+        'x-stainless-os': 'MacOS'
+      }
+
+      const initialPick = await unifiedClaudeScheduler.selectAccountForApiKey(
+        { id: 'key-soft-filter', name: 'Soft Filter Key' },
+        null,
+        'claude-sonnet-4-5',
+        null,
+        macHeaders
+      )
+      expect(initialPick.accountId).toBe('acct-mac-low-403')
+
+      unifiedClaudeScheduler.markRecentTransient403('acct-mac-low-403')
+
+      const globalFallback = await unifiedClaudeScheduler.selectAccountForApiKey(
+        { id: 'key-soft-filter', name: 'Soft Filter Key' },
+        null,
+        'claude-sonnet-4-5',
+        null,
+        macHeaders
+      )
+      expect(globalFallback.accountId).toBe('acct-linux-high-healthy')
+
+      accountGroupService.getGroup.mockResolvedValue({
+        id: 'g-soft-filter',
+        name: 'Soft Filter Group',
+        platform: 'claude'
+      })
+      accountGroupService.getGroupMembers.mockResolvedValue([
+        'acct-mac-low-403',
+        'acct-linux-high-healthy'
+      ])
+
+      const groupFallback = await unifiedClaudeScheduler.selectAccountForApiKey(
+        {
+          id: 'key-soft-filter-grp',
+          name: 'Soft Filter Group Key',
+          claudeAccountId: 'group:g-soft-filter'
+        },
+        null,
+        'claude-sonnet-4-5',
+        null,
+        macHeaders
+      )
+      expect(groupFallback.accountId).toBe('acct-linux-high-healthy')
     })
   })
 })
