@@ -1,7 +1,29 @@
+// 运行时子路径前缀检测（支持同一份镜像按 PUBLIC_BASE_PATH 挂在任意 /<prefix>/admin-next/ 下）
+const ADMIN_NEXT_SEGMENT = '/' + 'admin-next'
+const detectRuntimePrefix = () => {
+  if (typeof window !== 'undefined' && window.location && window.location.pathname) {
+    const idx = window.location.pathname.indexOf(ADMIN_NEXT_SEGMENT)
+    if (idx > 0) {
+      return window.location.pathname.slice(0, idx).replace(/\/+$/, '')
+    }
+  }
+  return ''
+}
+
+const runtimePrefix = import.meta.env.DEV ? '' : detectRuntimePrefix()
+const defaultBasePath = import.meta.env.DEV ? '/admin/' : `${ADMIN_NEXT_SEGMENT}/`
+const configuredBasePath = import.meta.env.VITE_APP_BASE_URL || defaultBasePath
+
 // App 配置
 export const APP_CONFIG = {
-  basePath: import.meta.env.VITE_APP_BASE_URL || (import.meta.env.DEV ? '/admin/' : '/web/admin/'),
-  apiPrefix: import.meta.env.DEV ? '/webapi' : ''
+  basePath: import.meta.env.DEV
+    ? configuredBasePath
+    : runtimePrefix
+      ? `${runtimePrefix}${ADMIN_NEXT_SEGMENT}/`
+      : configuredBasePath,
+  apiPrefix: import.meta.env.DEV
+    ? '/webapi'
+    : runtimePrefix || import.meta.env.VITE_API_PREFIX || ''
 }
 
 export const getAppUrl = (path = '') => {

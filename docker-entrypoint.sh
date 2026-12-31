@@ -60,6 +60,34 @@ else
   fi
 fi
 
+# 🌐 运行时子路径适配（支持同一镜像通过 PUBLIC_BASE_PATH=/cc1 挂在任意子路径下，无需重编前端）
+ADMIN_DIST_DIR="/app/web/admin-spa/dist"
+ADMIN_DIST_ORIG="/app/web/admin-spa/.dist-origin"
+if [ -d "$ADMIN_DIST_DIR" ]; then
+  # 规范化 PUBLIC_BASE_PATH：去掉首尾多余斜杠；空或 / 表示根路径
+  NORM_PREFIX="$(printf '%s' "${PUBLIC_BASE_PATH:-}" | sed -e 's|^/*||' -e 's|/*$||')"
+  if [ -n "$NORM_PREFIX" ]; then
+    NORM_PREFIX="/$NORM_PREFIX"
+  fi
+  CURRENT_PREFIX=""
+  if [ -f "$ADMIN_DIST_DIR/.public_base_path" ]; then
+    CURRENT_PREFIX="$(cat "$ADMIN_DIST_DIR/.public_base_path")"
+  fi
+  if [ "$NORM_PREFIX" != "$CURRENT_PREFIX" ]; then
+    if [ ! -d "$ADMIN_DIST_ORIG" ]; then
+      cp -a "$ADMIN_DIST_DIR" "$ADMIN_DIST_ORIG"
+    else
+      rm -rf "$ADMIN_DIST_DIR"
+      cp -a "$ADMIN_DIST_ORIG" "$ADMIN_DIST_DIR"
+    fi
+    if [ -n "$NORM_PREFIX" ]; then
+      echo "🔧 适配管理后台运行子路径: ${NORM_PREFIX}/admin-next/"
+      find "$ADMIN_DIST_DIR" -type f \( -name '*.html' -o -name '*.js' -o -name '*.css' \)         -exec sed -i "s|/admin-next/|${NORM_PREFIX}/admin-next/|g" {} +
+    fi
+    printf '%s' "$NORM_PREFIX" > "$ADMIN_DIST_DIR/.public_base_path"
+  fi
+fi
+
 # 启动应用
 echo "🌐 启动 Claude Relay Service..."
 exec "$@"
