@@ -160,3 +160,11 @@ curl -s -o /dev/null -w "%{http_code}\n" https://niubi.cc-flyer.com/cc/health
 - 上线必须 Agent 自己 SSH 执行，不要只给用户命令
 - 禁止在日志、回复、提交中输出生产 `JWT_SECRET` / `ENCRYPTION_KEY` / 管理员密码
 - 修改上线流程时同步更新本文件
+
+## 多实例舰队部署（crs-fleet / 43.134.133.185）
+
+需要部署多个独立 CC 服务并与 `new-api` 渠道一一对应时，**统一使用独立的 `crs-fleet` 运维仓库（Route A：Docker Compose 共用 GHCR 镜像 + `*.cc-flyer.com` 二级子域名 + `new-api_new-api-network` 内网直连）**，禁止重新讨论架构或手工拼接配置：
+
+- 运维仓库：本地 `/Users/smy/crs-fleet`，服务器 `ubuntu@43.134.133.185`（SSH 别名 `lovbrowser-prod`）上的 `/opt/crs-fleet`
+- 共享镜像：推送到 `master-cc-on` 后由 `.github/workflows/build-ghcr-image.yml` 自动构建并推送到 `ghcr.io/lov-team/claude-relay-service:master-cc-on`（及 `:sha-<shortsha>`）
+- 详细标准操作流程（`crs-ctl create / enable / status / upgrade / backup / remove`）见 `/Users/smy/crs-fleet/AGENTS.md` 与全局 Skill `crs-fleet-deploy`
